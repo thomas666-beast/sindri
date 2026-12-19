@@ -16,7 +16,9 @@ import (
 	"github.com/thomas666-beast/sindri/internal/auth"
 	"github.com/thomas666-beast/sindri/internal/config"
 	"github.com/thomas666-beast/sindri/internal/crypto"
+	"github.com/thomas666-beast/sindri/internal/currency"
 	"github.com/thomas666-beast/sindri/internal/db"
+	"github.com/thomas666-beast/sindri/internal/db/dbgen"
 	"github.com/thomas666-beast/sindri/internal/dbadapter"
 	"github.com/thomas666-beast/sindri/internal/httpapi"
 )
@@ -46,6 +48,12 @@ func run() error {
 	}
 	defer pool.Close()
 
+	// Enable exactly the currencies listed in CURRENCIES (first = default).
+	if err := currency.NewService(dbgen.New(pool)).Sync(ctx, cfg.Currencies); err != nil {
+		return err
+	}
+	slog.Info("currencies enabled", "codes", cfg.Currencies)
+
 	dbq := dbadapter.New(pool)
 	defer dbq.Close()
 	reqval.RegisterDBWithPlaceholder(dbq, "$")
@@ -62,12 +70,17 @@ func run() error {
 		CookieSecure:   cfg.CookieSecure,
 		UploadsDir:     cfg.UploadsDir,
 		AllowedOrigins: cfg.AllowedOrigins,
+		WebDistDir:     cfg.WebDistDir,
 	})
 
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.HTTPPort),
 		Handler:           router,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       60 * time.Second, // bounds slow uploads; WS reads are hijacked
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+		// No WriteTimeout: it would kill long-lived WebSocket connections.
 	}
 
 	errCh := make(chan error, 1)

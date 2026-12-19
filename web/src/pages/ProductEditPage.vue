@@ -111,7 +111,7 @@ async function loadCategories() {
 }
 
 const preview = computed(() => {
-  const cur = product.value?.currency_code ?? 'USD';
+  const cur = product.value?.currency_code ?? '';
   const cents = parseAmount(priceStr.value, digitsFor(currencies.value, cur));
   if (cents == null || cents <= 0) return '';
   return fmtAmount(currencies.value, cents, cur);
@@ -128,7 +128,7 @@ async function submit() {
     return;
   }
 
-  const cur = product.value?.currency_code ?? 'USD';
+  const cur = product.value?.currency_code ?? '';
   const priceCents = parseAmount(priceStr.value, digitsFor(currencies.value, cur));
   if (priceCents == null || priceCents <= 0) {
     submitError.value = 'price must be a positive amount';

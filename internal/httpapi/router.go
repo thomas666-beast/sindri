@@ -4,7 +4,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"net/http"
 
 	"github.com/thomas666-beast/sindri/internal/admin"
 	"github.com/thomas666-beast/sindri/internal/auth"
@@ -33,6 +32,9 @@ type Deps struct {
 	CookieSecure   bool
 	UploadsDir     string
 	AllowedOrigins []string
+	// WebDistDir, when set, serves the built SPA (web/dist) from the API
+	// process with an index.html fallback for client routes (/admin, ...).
+	WebDistDir string
 }
 
 func NewRouter(d Deps) *chi.Mux {
@@ -43,10 +45,13 @@ func NewRouter(d Deps) *chi.Mux {
 	r.Use(middleware.Logger)
 	r.Use(LogErrors)
 	r.Use(middleware.Recoverer)
+	// gzip JSON/JS/CSS/SVG. Images are already compressed; WebSocket
+	// upgrades pass through (the writer supports Hijack).
+	r.Use(middleware.Compress(5, "application/json", "text/html", "text/css",
+		"text/plain", "application/javascript", "text/javascript", "image/svg+xml"))
 
-	// Serve uploaded files
-	fs := http.FileServer(http.Dir(d.UploadsDir))
-	r.Handle("/uploads/*", http.StripPrefix("/uploads/", fs))
+	// Serve uploaded files (no listing, no secure/)
+	r.Handle("/uploads/*", uploadsHandler(d.UploadsDir))
 
 	queries := dbgen.New(d.Pool)
 	userChecker := auth.NewDBUserChecker(queries)
@@ -114,7 +119,7 @@ func NewRouter(d Deps) *chi.Mux {
 			r.Post("/logout", logoutHandler(d.Auth, d.CookieSecure))
 		})
 
-		r.Get("/ws/chat", chatWSHandler(d.Auth, hub, d.AllowedOrigins))
+		r.Get("/ws/chat", chatWSHandler(d.Auth, userChecker, hub, d.AllowedOrigins))
 
 		// ---- authenticated ----
 		r.Group(func(r chi.Router) {
@@ -191,7 +196,7 @@ func NewRouter(d Deps) *chi.Mux {
 				r.Post("/conversations/group", chatCreateGroupHandler(chatSvc))
 				r.Get("/conversations/{id}", chatGetHandler(chatSvc))
 				r.Get("/conversations/{id}/messages", chatListMessagesHandler(chatSvc))
-				r.Post("/conversations/{id}/messages", chatSendMessageHandler(chatSvc))
+				r.Post("/conversations/{id}/messages", chatSendMessageHandler(chatSvc, hub))
 				r.Post("/conversations/{id}/read", chatMarkReadHandler(chatSvc))
 				r.Get("/unread", unreadMessagesHandler(chatSvc))
 				r.Get("/attachments/{id}", chatDownloadAttachmentHandler(chatSvc))
@@ -220,7 +225,7 @@ func NewRouter(d Deps) *chi.Mux {
 				r.Route("/users", func(r chi.Router) {
 					r.Get("/", adminListUsersHandler(adminSvc))
 					r.Get("/{id}", adminGetUserHandler(adminSvc))
-					r.Post("/{id}/disable", adminDisableUserHandler(adminSvc))
+					r.Post("/{id}/disable", adminDisableUserHandler(adminSvc, hub.DisconnectUser))
 					r.Post("/{id}/enable", adminEnableUserHandler(adminSvc))
 					r.Post("/{id}/kyc", adminSetKYCHandler(adminSvc))
 					r.Post("/{id}/admin", adminSetAdminHandler(adminSvc))
@@ -247,6 +252,10 @@ func NewRouter(d Deps) *chi.Mux {
 			})
 		})
 	})
+
+	if d.WebDistDir != "" {
+		r.NotFound(spaHandler(d.WebDistDir).ServeHTTP)
+	}
 
 	return r
 }

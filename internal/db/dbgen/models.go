@@ -10,6 +10,16 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type ActiveCurrency struct {
+	Code          string  `json:"code"`
+	Name          string  `json:"name"`
+	Symbol        string  `json:"symbol"`
+	DecimalDigits int16   `json:"decimal_digits"`
+	Kind          string  `json:"kind"`
+	Network       *string `json:"network"`
+	SortOrder     int16   `json:"sort_order"`
+}
+
 type Category struct {
 	ID          string      `json:"id"`
 	Slug        string      `json:"slug"`
@@ -67,6 +77,9 @@ type Currency struct {
 	DecimalDigits int16     `json:"decimal_digits"`
 	IsActive      bool      `json:"is_active"`
 	CreatedAt     time.Time `json:"created_at"`
+	Kind          string    `json:"kind"`
+	Network       *string   `json:"network"`
+	SortOrder     int16     `json:"sort_order"`
 }
 
 type Dispute struct {

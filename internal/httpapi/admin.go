@@ -44,7 +44,7 @@ func adminGetUserHandler(svc *admin.Service) http.HandlerFunc {
 	}
 }
 
-func adminDisableUserHandler(svc *admin.Service) http.HandlerFunc {
+func adminDisableUserHandler(svc *admin.Service, onDisable func(userID string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req requests.DisableUser
 		if ok, status, body := bind(r, &req); !ok {
@@ -60,6 +60,9 @@ func adminDisableUserHandler(svc *admin.Service) http.HandlerFunc {
 			}
 			writeError(w, http.StatusInternalServerError, "disable failed")
 			return
+		}
+		if onDisable != nil {
+			onDisable(chi.URLParam(r, "id")) // drop live sockets
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"data": u})
 	}

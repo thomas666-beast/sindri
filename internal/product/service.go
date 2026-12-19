@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/thomas666-beast/sindri/internal/db/dbgen"
@@ -62,7 +63,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Product, error) 
 	if in.Price <= 0 {
 		return nil, ErrInvalidInput
 	}
-	if len(in.CurrencyCode) != 3 {
+	if l := len(in.CurrencyCode); l < 2 || l > 16 {
 		return nil, ErrInvalidInput
 	}
 
@@ -88,6 +89,10 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (*Product, error) 
 		CategoryID:   categoryUUID,
 	})
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23503" && pgErr.ConstraintName == "products_currency_code_fkey" {
+			return nil, fmt.Errorf("%w: unknown currency", ErrInvalidInput)
+		}
 		return nil, fmt.Errorf("create product: %w", err)
 	}
 	return toProduct(

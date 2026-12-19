@@ -18,7 +18,7 @@ func (r *CreateProduct) Rules() map[string][]string {
 	return map[string][]string{
 		"Title":        {"required", "min:1", "max:200"},
 		"Price":        {"required", "gte:1"},
-		"CurrencyCode": {"required", "min:3", "max:3", "exists:currencies,code"},
+		"CurrencyCode": {"required", "min:2", "max:16", "exists:active_currencies,code"},
 	}
 }
 

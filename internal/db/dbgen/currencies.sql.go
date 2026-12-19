@@ -20,18 +20,35 @@ func (q *Queries) CountCurrencies(ctx context.Context) (int64, error) {
 	return count, err
 }
 
+const defaultCurrency = `-- name: DefaultCurrency :one
+SELECT code FROM currencies
+WHERE is_active = TRUE
+ORDER BY sort_order, code
+LIMIT 1
+`
+
+func (q *Queries) DefaultCurrency(ctx context.Context) (string, error) {
+	row := q.db.QueryRow(ctx, defaultCurrency)
+	var code string
+	err := row.Scan(&code)
+	return code, err
+}
+
 const getCurrency = `-- name: GetCurrency :one
-SELECT code, name, symbol, decimal_digits, is_active
+SELECT code, name, symbol, decimal_digits, is_active, kind, network, sort_order
 FROM currencies
 WHERE code = $1
 `
 
 type GetCurrencyRow struct {
-	Code          string `json:"code"`
-	Name          string `json:"name"`
-	Symbol        string `json:"symbol"`
-	DecimalDigits int16  `json:"decimal_digits"`
-	IsActive      bool   `json:"is_active"`
+	Code          string  `json:"code"`
+	Name          string  `json:"name"`
+	Symbol        string  `json:"symbol"`
+	DecimalDigits int16   `json:"decimal_digits"`
+	IsActive      bool    `json:"is_active"`
+	Kind          string  `json:"kind"`
+	Network       *string `json:"network"`
+	SortOrder     int16   `json:"sort_order"`
 }
 
 func (q *Queries) GetCurrency(ctx context.Context, code string) (GetCurrencyRow, error) {
@@ -43,23 +60,100 @@ func (q *Queries) GetCurrency(ctx context.Context, code string) (GetCurrencyRow,
 		&i.Symbol,
 		&i.DecimalDigits,
 		&i.IsActive,
+		&i.Kind,
+		&i.Network,
+		&i.SortOrder,
 	)
 	return i, err
 }
 
+const listAllCurrencies = `-- name: ListAllCurrencies :many
+SELECT code, name, symbol, decimal_digits, is_active, kind, network, sort_order
+FROM currencies
+ORDER BY is_active DESC, sort_order, code
+`
+
+type ListAllCurrenciesRow struct {
+	Code          string  `json:"code"`
+	Name          string  `json:"name"`
+	Symbol        string  `json:"symbol"`
+	DecimalDigits int16   `json:"decimal_digits"`
+	IsActive      bool    `json:"is_active"`
+	Kind          string  `json:"kind"`
+	Network       *string `json:"network"`
+	SortOrder     int16   `json:"sort_order"`
+}
+
+// Every currency, including disabled ones (for formatting old balances).
+func (q *Queries) ListAllCurrencies(ctx context.Context) ([]ListAllCurrenciesRow, error) {
+	rows, err := q.db.Query(ctx, listAllCurrencies)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAllCurrenciesRow{}
+	for rows.Next() {
+		var i ListAllCurrenciesRow
+		if err := rows.Scan(
+			&i.Code,
+			&i.Name,
+			&i.Symbol,
+			&i.DecimalDigits,
+			&i.IsActive,
+			&i.Kind,
+			&i.Network,
+			&i.SortOrder,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAllCurrencyCodes = `-- name: ListAllCurrencyCodes :many
+SELECT code FROM currencies ORDER BY code
+`
+
+func (q *Queries) ListAllCurrencyCodes(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listAllCurrencyCodes)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var code string
+		if err := rows.Scan(&code); err != nil {
+			return nil, err
+		}
+		items = append(items, code)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listCurrencies = `-- name: ListCurrencies :many
-SELECT code, name, symbol, decimal_digits, is_active
+SELECT code, name, symbol, decimal_digits, is_active, kind, network, sort_order
 FROM currencies
 WHERE is_active = TRUE
-ORDER BY code
+ORDER BY sort_order, code
 `
 
 type ListCurrenciesRow struct {
-	Code          string `json:"code"`
-	Name          string `json:"name"`
-	Symbol        string `json:"symbol"`
-	DecimalDigits int16  `json:"decimal_digits"`
-	IsActive      bool   `json:"is_active"`
+	Code          string  `json:"code"`
+	Name          string  `json:"name"`
+	Symbol        string  `json:"symbol"`
+	DecimalDigits int16   `json:"decimal_digits"`
+	IsActive      bool    `json:"is_active"`
+	Kind          string  `json:"kind"`
+	Network       *string `json:"network"`
+	SortOrder     int16   `json:"sort_order"`
 }
 
 func (q *Queries) ListCurrencies(ctx context.Context) ([]ListCurrenciesRow, error) {
@@ -77,6 +171,9 @@ func (q *Queries) ListCurrencies(ctx context.Context) ([]ListCurrenciesRow, erro
 			&i.Symbol,
 			&i.DecimalDigits,
 			&i.IsActive,
+			&i.Kind,
+			&i.Network,
+			&i.SortOrder,
 		); err != nil {
 			return nil, err
 		}
@@ -86,4 +183,17 @@ func (q *Queries) ListCurrencies(ctx context.Context) ([]ListCurrenciesRow, erro
 		return nil, err
 	}
 	return items, nil
+}
+
+const syncActiveCurrencies = `-- name: SyncActiveCurrencies :exec
+UPDATE currencies
+SET is_active  = (code = ANY($1::text[])),
+    sort_order = COALESCE(array_position($1::text[], code::text), 0)::smallint
+`
+
+// Enables exactly the given codes (in the given order) and disables the rest.
+// array_position gives the 1-based index used for sort_order.
+func (q *Queries) SyncActiveCurrencies(ctx context.Context, codes []string) error {
+	_, err := q.db.Exec(ctx, syncActiveCurrencies, codes)
+	return err
 }

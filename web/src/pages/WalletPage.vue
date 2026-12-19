@@ -4,7 +4,7 @@ import { RouterLink } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import * as walletApi from '../api/wallet';
 import * as withdrawalsApi from '../api/withdrawals';
-import { digitsFor, fmtAmount, getCurrencies, parseAmount, symbolFor } from '../lib/money';
+import { digitsFor, fmtAmount, getCurrencies, labelFor, parseAmount, symbolFor } from '../lib/money';
 import CopyId from '../components/CopyId.vue';
 
 const { t } = useI18n();
@@ -20,14 +20,14 @@ const hasMore = ref(false);
 const error = ref<string | null>(null);
 
 // deposit (input in dollars, sent as cents)
-const depCurrency = ref('USD');
+const depCurrency = ref('');
 const depAmountStr = ref('');
 const depSubmitting = ref(false);
 const depError = ref<string | null>(null);
 const depSuccess = ref<string | null>(null);
 
 // withdrawal request (input in dollars, sent as cents)
-const wdCurrency = ref('USD');
+const wdCurrency = ref('');
 const wdAmountStr = ref('');
 const wdSubmitting = ref(false);
 const wdError = ref<string | null>(null);
@@ -56,10 +56,11 @@ async function loadWallets() {
 async function loadCurrencies() {
   try {
     currencies.value = await getCurrencies();
-    if (currencies.value.length && !currencies.value.find((c) => c.code === 'USD')) {
+    // Default = first entry of CURRENCIES in .env
+    if (currencies.value.length) {
       const first = currencies.value[0].code;
-      depCurrency.value = first;
-      wdCurrency.value = first;
+      if (!currencies.value.find((c) => c.code === depCurrency.value)) depCurrency.value = first;
+      if (!currencies.value.find((c) => c.code === wdCurrency.value)) wdCurrency.value = first;
     }
   } catch {
     // non-fatal
@@ -217,7 +218,7 @@ onMounted(async () => {
             <span class="label">{{ t('wallet.currency') }}</span>
             <select v-model="depCurrency">
               <option v-for="c in currencies" :key="c.code" :value="c.code">
-                {{ c.code }}
+                {{ labelFor(currencies, c.code) }}
               </option>
             </select>
           </label>
@@ -249,7 +250,7 @@ onMounted(async () => {
             <span class="label">{{ t('wallet.currency') }}</span>
             <select v-model="wdCurrency">
               <option v-for="c in currencies" :key="c.code" :value="c.code">
-                {{ c.code }}
+                {{ labelFor(currencies, c.code) }}
               </option>
             </select>
           </label>

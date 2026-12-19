@@ -5,7 +5,7 @@ import { useI18n } from 'vue-i18n';
 import * as productsApi from '../api/products';
 import * as walletApi from '../api/wallet';
 import * as categoriesApi from '../api/categories';
-import { digitsFor, fmtAmount, parseAmount, symbolFor } from '../lib/money';
+import { digitsFor, fmtAmount, labelFor, parseAmount, symbolFor } from '../lib/money';
 
 const { t } = useI18n();
 const router = useRouter();
@@ -13,7 +13,7 @@ const router = useRouter();
 const title = ref('');
 const description = ref('');
 const priceStr = ref('');
-const currency = ref('USD');
+const currency = ref('');
 const currencies = ref<walletApi.Currency[]>([]);
 
 const topCats = ref<categoriesApi.Category[]>([]);
@@ -27,7 +27,8 @@ const error = ref<string | null>(null);
 async function loadCurrencies() {
   try {
     currencies.value = await walletApi.listCurrencies();
-    if (currencies.value.length && !currencies.value.find((c) => c.code === 'USD')) {
+    // Default = first entry of CURRENCIES in .env
+    if (currencies.value.length && !currencies.value.find((c) => c.code === currency.value)) {
       currency.value = currencies.value[0].code;
     }
   } catch {
@@ -154,7 +155,7 @@ onMounted(() => {
           <span class="label">{{ t('products.currency') }}</span>
           <select v-model="currency">
             <option v-for="c in currencies" :key="c.code" :value="c.code">
-              {{ c.code }} — {{ c.name }}
+              {{ labelFor(currencies, c.code) }} — {{ c.name }}
             </option>
           </select>
         </label>

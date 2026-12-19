@@ -32,6 +32,11 @@ export interface Message {
   body: string;
   created_at_unix: number;
   attachment?: Attachment;
+  client_id?: string;
+  system?: boolean;
+  command?: string;
+  /** client-only: optimistic send failed */
+  failed?: boolean;
 }
 
 export interface MessagePage {
@@ -40,8 +45,10 @@ export interface MessagePage {
   has_more: boolean;
 }
 
-export async function listConversations(): Promise<Conversation[]> {
-  const { data } = await api.get<{ data: Conversation[] }>('/chat/conversations');
+export async function listConversations(limit = 30, offset = 0): Promise<Conversation[]> {
+  const { data } = await api.get<{ data: Conversation[] }>('/chat/conversations', {
+    params: { limit, offset },
+  });
   return data.data;
 }
 
@@ -82,9 +89,8 @@ export async function markRead(conversationId: string): Promise<void> {
 export async function uploadAttachment(convId: string, file: File): Promise<Message> {
   const formData = new FormData();
   formData.append('file', file);
-  const { data } = await api.post<{ data: Message }>(`/chat/conversations/${convId}/upload`, formData, {
-    headers: { 'Content-Type': 'multipart/form-data' }
-  });
+  // Let the browser set the multipart boundary.
+  const { data } = await api.post<{ data: Message }>(`/chat/conversations/${convId}/upload`, formData);
   return data.data;
 }
 

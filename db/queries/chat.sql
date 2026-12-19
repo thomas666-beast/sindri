@@ -116,44 +116,77 @@ FROM chat_messages WHERE id = $1;
 SELECT id FROM chat_attachments WHERE message_id = $1;
 
 -- name: ListMyConversations :many
+-- One row per conversation the user belongs to. LATERAL subqueries replace
+-- the previous 5 correlated subqueries; each one is a single index probe on
+-- chat_messages_conv_idx (conversation_id, created_at DESC, id DESC).
+-- Messages before the member's cleared_at are ignored (same rule as
+-- ListMessages).
 SELECT
     c.id,
     c.kind,
     c.title,
     c.created_at,
     c.updated_at,
-    (SELECT count(*) FROM chat_members WHERE conversation_id = c.id) AS member_count,
-    
-    -- Last Message Details
-    (SELECT m.ciphertext FROM chat_messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1) AS last_ciphertext,
-    (SELECT m.nonce FROM chat_messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1) AS last_nonce,
-    
-    -- Last Attachment ID (ONLY if it belongs to the last message)
-    COALESCE(
-        (SELECT a.id::text 
-         FROM chat_attachments a 
-         JOIN chat_messages m ON m.id = a.message_id 
-         WHERE m.conversation_id = c.id 
-           AND m.id = (SELECT id FROM chat_messages WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1)
-         LIMIT 1), 
-        ''
-    ) AS last_attachment_id,
-    
-    -- Unread Count
-    (
-        SELECT count(*)::bigint 
-        FROM chat_messages m 
-        WHERE m.conversation_id = c.id
-          AND m.created_at > COALESCE(
-              (SELECT last_read_at FROM chat_members WHERE conversation_id = c.id AND user_id = sqlc.arg('user_id')::uuid),
-              '1970-01-01'::timestamptz
-          )
-          AND m.author_id != sqlc.arg('user_id')::uuid
-    ) AS unread_count
-
-FROM chat_conversations c
-JOIN chat_members m ON m.conversation_id = c.id
-WHERE m.user_id = sqlc.arg('user_id')::uuid
+    mc.member_count,
+    lm.ciphertext AS last_ciphertext,
+    lm.nonce      AS last_nonce,
+    COALESCE(la.id::text, '')::text AS last_attachment_id,
+    uc.unread_count
+FROM chat_members me
+JOIN chat_conversations c ON c.id = me.conversation_id
+CROSS JOIN LATERAL (
+    SELECT count(*)::bigint AS member_count
+    FROM chat_members x WHERE x.conversation_id = c.id
+) mc
+LEFT JOIN LATERAL (
+    SELECT m.id, m.ciphertext, m.nonce
+    FROM chat_messages m
+    WHERE m.conversation_id = c.id
+      AND (me.cleared_at IS NULL OR m.created_at > me.cleared_at)
+    ORDER BY m.created_at DESC, m.id DESC
+    LIMIT 1
+) lm ON TRUE
+LEFT JOIN LATERAL (
+    SELECT a.id FROM chat_attachments a WHERE a.message_id = lm.id LIMIT 1
+) la ON TRUE
+CROSS JOIN LATERAL (
+    SELECT count(*)::bigint AS unread_count
+    FROM chat_messages m
+    WHERE m.conversation_id = c.id
+      AND m.author_id <> me.user_id
+      AND m.created_at > COALESCE(me.last_read_at, '-infinity'::timestamptz)
+      AND (me.cleared_at IS NULL OR m.created_at > me.cleared_at)
+) uc
+WHERE me.user_id = sqlc.arg('user_id')::uuid
 ORDER BY c.updated_at DESC, c.id DESC
 LIMIT sqlc.arg('limit') OFFSET sqlc.arg('offset');
 
+-- name: ListMembersForConversations :many
+-- Batched member lookup for ListMyConversations (replaces one query per row).
+SELECT
+    m.conversation_id,
+    u.id,
+    u.username,
+    m.last_read_at
+FROM chat_members m
+JOIN users u ON u.id = m.user_id
+WHERE m.conversation_id = ANY(sqlc.arg('conversation_ids')::uuid[])
+ORDER BY m.conversation_id, m.joined_at ASC;
+
+-- name: MarkConversationReadReturning :one
+UPDATE chat_members
+SET last_read_at = now()
+WHERE conversation_id = $1 AND user_id = $2
+RETURNING last_read_at;
+
+-- name: InsertMessageAndTouch :one
+-- Insert a message and bump the conversation's updated_at in one round trip.
+WITH ins AS (
+    INSERT INTO chat_messages (conversation_id, author_id, ciphertext, nonce)
+    VALUES ($1, $2, $3, $4)
+    RETURNING id, conversation_id, author_id, created_at
+), touch AS (
+    UPDATE chat_conversations SET updated_at = now()
+    WHERE id = (SELECT conversation_id FROM ins)
+)
+SELECT id, conversation_id, author_id, created_at FROM ins;

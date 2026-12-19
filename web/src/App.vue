@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, provide, ref, watch } from 'vue';
 import { useAuthStore } from './stores/auth';
 import { useNotificationsStore } from './stores/notifications';
 import { useChatStore } from './stores/chatStore';
-import { useChatSocket } from './lib/ws';
+import { useChatSocket, startChatSocket, stopChatSocket } from './lib/ws';
 import MatrixRain from './components/MatrixRain.vue';
 import TopBar from './components/TopBar.vue';
 import SideNav from './components/SideNav.vue';
@@ -14,30 +14,49 @@ const router = useRouter();
 const auth = useAuthStore();
 const notifStore = useNotificationsStore();
 const chatStore = useChatStore();
-const socket = useChatSocket();
+// Shared socket; opened only while logged in (see watch below).
+const socket = useChatSocket(false);
 
 // This key is only for the inner page content
 const pageKey = ref(0);
+provide('pageKey', pageKey);
+
+// 'admin' → AdminLayout (rendered by the nested /admin route),
+// 'bare' → page only (admin login), default → user app shell.
+const layout = computed(() => route.meta.layout ?? 'app');
 
 // GLOBAL LISTENER
 socket.onMessage((msg) => {
   if (msg.type === 'notification' && msg.notification) {
     notifStore.receiveNotification(msg.notification);
-    // MAGIC: If we are on the same page, silently refresh it
-    pageKey.value++;
+    // MAGIC: If we are on the same page, silently refresh it.
+    // Never remount the chat page: it would drop its live state.
+    if (route.name !== 'chat') pageKey.value++;
   }
   if (msg.type === 'chat.unread') {
     if (route.name !== 'chat') {
       chatStore.incrementUnread();
     }
   }
-});
-
-onMounted(() => {
-  if (auth.user) {
+  // Read on another device → badge may have changed.
+  if (msg.type === 'read' && msg.user_id === auth.user?.id && route.name !== 'chat') {
     chatStore.refreshUnread();
   }
 });
+
+watch(
+  () => auth.user?.id,
+  (id) => {
+    if (id) {
+      startChatSocket();
+      chatStore.refreshUnread();
+    } else {
+      stopChatSocket();
+      chatStore.clearUnread();
+    }
+  },
+  { immediate: true }
+);
 
 // --- THE GLOBAL SILENT REFRESH (FOR CLICKS) ---
 router.beforeEach((to, from) => {
@@ -51,6 +70,8 @@ router.beforeEach((to, from) => {
 </script>
 
 <template>
+  <RouterView v-if="layout === 'admin' || layout === 'bare'" />
+  <template v-else>
   <MatrixRain v-if="!auth.user" />
   <div class="app-shell" :class="{ 'with-sidebar': !!auth.user }">
     <TopBar />
@@ -66,6 +87,7 @@ router.beforeEach((to, from) => {
       </div>
     </main>
   </div>
+  </template>
 </template>
 
 <style scoped>

@@ -4,7 +4,7 @@ import { RouterLink } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import * as dashboardApi from '../api/dashboard';
 import * as walletApi from '../api/wallet';
-import { fmtAmount, symbolFor, getCurrencies } from '../lib/money';
+import { defaultCurrency, fmtAmount, labelFor, symbolFor, getCurrencies } from '../lib/money';
 
 const { t } = useI18n();
 const stats = ref<dashboardApi.DashboardStats | null>(null);
@@ -40,9 +40,16 @@ onMounted(async () => {
       <div class="stats-grid">
         <div class="stat-card highlight">
           <div class="stat-label">{{ t('dashboard.total_earned') }}</div>
-          <div class="stat-value">
-            {{ symbolFor(currencies, 'USD') }}
-            {{ fmtAmount(currencies, stats.total_earned, 'USD') }}
+          <div v-if="stats.earned_by_currency?.length" class="stat-value earned-list">
+            <div v-for="e in stats.earned_by_currency" :key="e.currency_code">
+              {{ symbolFor(currencies, e.currency_code) }}
+              {{ fmtAmount(currencies, e.amount, e.currency_code) }}
+              <span class="earned-code">{{ labelFor(currencies, e.currency_code) }}</span>
+            </div>
+          </div>
+          <div v-else class="stat-value">
+            {{ symbolFor(currencies, defaultCurrency(currencies)) }}
+            {{ fmtAmount(currencies, 0, defaultCurrency(currencies)) }}
           </div>
           <div class="stat-hint">{{ t('dashboard.after_fees') }}</div>
         </div>
@@ -108,6 +115,8 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.earned-list { display: flex; flex-direction: column; gap: 2px; }
+.earned-code { font-size: 0.7rem; opacity: 0.6; margin-left: 4px; }
 .dashboard {
   width: 100%;
   display: flex;

@@ -3,6 +3,8 @@ package db
 import (
 	"context"
 	"fmt"
+	"runtime"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -13,8 +15,14 @@ func Connect(ctx context.Context, databaseURL string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
 	}
-	cfg.MaxConns = 10
-	cfg.MinConns = 1
+	// Respect pool_max_conns / pool_min_conns in DATABASE_URL when given.
+	if !strings.Contains(databaseURL, "pool_max_conns") {
+		cfg.MaxConns = int32(max(10, 4*runtime.NumCPU()))
+	}
+	if !strings.Contains(databaseURL, "pool_min_conns") {
+		cfg.MinConns = 1
+	}
+	cfg.HealthCheckPeriod = time.Minute
 	cfg.MaxConnLifetime = time.Hour
 	cfg.MaxConnIdleTime = 30 * time.Minute
 

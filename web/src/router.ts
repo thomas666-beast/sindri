@@ -1,9 +1,42 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import { useAuthStore } from './stores/auth';
 
+declare module 'vue-router' {
+  interface RouteMeta {
+    public?: boolean;
+    admin?: boolean;
+    /** 'admin' = admin panel layout, 'bare' = no chrome, default = user app */
+    layout?: 'admin' | 'bare';
+  }
+}
+
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
+    // ── Admin panel: separate layout at /admin, own login at /admin/login ──
+    {
+      path: '/admin/login',
+      name: 'admin-login',
+      component: () => import('./pages/AdminLoginPage.vue'),
+      meta: { public: true, layout: 'bare' },
+    },
+    {
+      path: '/admin',
+      component: () => import('./layouts/AdminLayout.vue'),
+      meta: { admin: true, layout: 'admin' },
+      children: [
+        { path: 'withdrawals', name: 'admin-withdrawals', component: () => import('./pages/AdminWithdrawalsPage.vue') },
+        { path: '', name: 'admin', component: () => import('./pages/AdminDashboardPage.vue') },
+        { path: 'users', name: 'admin-users', component: () => import('./pages/AdminPage.vue') },
+        { path: 'tickets', name: 'admin-tickets', component: () => import('./pages/AdminTicketsPage.vue') },
+        { path: 'users/:id', name: 'admin-user', component: () => import('./pages/AdminUserDetailPage.vue') },
+        { path: 'tickets/:id', name: 'admin-ticket', component: () => import('./pages/AdminTicketDetailPage.vue') },
+        { path: 'orders', name: 'admin-orders', component: () => import('./pages/AdminOrdersPage.vue') },
+        { path: 'lookup', name: 'admin-lookup', component: () => import('./pages/AdminOrderLookupPage.vue') },
+        { path: 'transactions', name: 'admin-transactions', component: () => import('./pages/AdminTransactionsPage.vue') },
+        { path: 'settings', name: 'admin-settings', component: () => import('./pages/AdminSettingsPage.vue') },
+      ],
+    },
     { 
       path: '/welcome', 
       name: 'welcome', 
@@ -72,42 +105,6 @@ export const router = createRouter({
       component: () => import('./pages/InvoiceNewPage.vue'),
     },
     {
-      path: '/admin/withdrawals',
-      name: 'admin-withdrawals',
-      component: () => import('./pages/AdminWithdrawalsPage.vue'),
-      meta: { admin: true },
-    },
-    {
-      path: '/admin',
-      name: 'admin',
-      component: () => import('./pages/AdminDashboardPage.vue'),
-      meta: { admin: true },
-    },
-    {
-      path: '/admin/users',
-      name: 'admin-users',
-      component: () => import('./pages/AdminPage.vue'),
-      meta: { admin: true },
-    },
-    {
-      path: '/admin/tickets',
-      name: 'admin-tickets',
-      component: () => import('./pages/AdminTicketsPage.vue'),
-      meta: { admin: true },
-    },
-    {
-      path: '/admin/users/:id',
-      name: 'admin-user',
-      component: () => import('./pages/AdminUserDetailPage.vue'),
-      meta: { admin: true },
-    },
-    {
-      path: '/admin/tickets/:id',
-      name: 'admin-ticket',
-      component: () => import('./pages/AdminTicketDetailPage.vue'),
-      meta: { admin: true },
-    },
-    {
       path: '/chat',
       name: 'chat',
       component: () => import('./pages/ChatPage.vue'),
@@ -134,12 +131,6 @@ export const router = createRouter({
       component: () => import('./pages/ProductEditPage.vue'),
     },
     {
-      path: '/admin/orders',
-      name: 'admin-orders',
-      component: () => import('./pages/AdminOrdersPage.vue'),
-      meta: { admin: true },
-    },
-    {
       path: '/tickets',
       name: 'tickets',
       component: () => import('./pages/TicketsPage.vue'),
@@ -161,28 +152,10 @@ export const router = createRouter({
       component: () => import('./pages/NotificationsPage.vue'),
     },
     {
-      path: '/admin/lookup',
-      name: 'admin-lookup',
-      component: () => import('./pages/AdminOrderLookupPage.vue'),
-      meta: { admin: true },
-    },
-    {
       path: '/dashboard',
       name: 'dashboard',
       component: () => import('./pages/DashboardPage.vue'),
     },
-    {
-      path: '/admin/transactions',
-      name: 'admin-transactions',
-      component: () => import('./pages/AdminTransactionsPage.vue'),
-      meta: { admin: true },
-    },
-    {
-      path: '/admin/settings',
-      name: 'admin-settings',
-      component: () => import('./pages/AdminSettingsPage.vue'),
-      meta: { admin: true },
-    }
   ],
 });
 
@@ -192,6 +165,17 @@ router.beforeEach(async (to) => {
   // Wait for the initial /me call to complete before deciding.
   if (!auth.initialized) {
     await auth.refresh();
+  }
+
+  if (to.meta.admin) {
+    // Admin area: its own login page, and admins only.
+    if (!auth.user || !auth.user.is_admin) {
+      return { name: 'admin-login', query: { redirect: to.fullPath } };
+    }
+    return;
+  }
+  if (to.name === 'admin-login' && auth.user?.is_admin) {
+    return { name: 'admin' };
   }
 
   if (!auth.user && !to.meta.public) {

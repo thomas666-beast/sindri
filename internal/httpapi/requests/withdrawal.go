@@ -13,7 +13,7 @@ type RequestWithdrawal struct {
 
 func (r *RequestWithdrawal) Rules() map[string][]string {
 	return map[string][]string{
-		"Currency": {"required", "min:3", "max:3", "exists:currencies,code"},
+		"Currency": {"required", "min:2", "max:16", "exists:currencies,code"},
 		"Amount":   {"required", "gte:1"},
 	}
 }

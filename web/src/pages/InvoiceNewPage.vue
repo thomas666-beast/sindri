@@ -4,7 +4,7 @@ import { RouterLink, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import * as invoicesApi from '../api/invoices';
 import * as walletApi from '../api/wallet';
-import { digitsFor, fmtAmount, parseAmount, symbolFor } from '../lib/money';
+import { digitsFor, fmtAmount, labelFor, parseAmount, symbolFor } from '../lib/money';
 import UserSearchInput from '../components/UserSearchInput.vue';
 
 const { t } = useI18n();
@@ -14,7 +14,7 @@ const buyerUsername = ref('');
 const title = ref('');
 const description = ref('');
 const amountStr = ref('');
-const currency = ref('USD');
+const currency = ref('');
 const currencies = ref<walletApi.Currency[]>([]);
 
 const submitting = ref(false);
@@ -23,7 +23,8 @@ const error = ref<string | null>(null);
 async function loadCurrencies() {
   try {
     currencies.value = await walletApi.listCurrencies();
-    if (currencies.value.length && !currencies.value.find((c) => c.code === 'USD')) {
+    // Default = first entry of CURRENCIES in .env
+    if (currencies.value.length && !currencies.value.find((c) => c.code === currency.value)) {
       currency.value = currencies.value[0].code;
     }
   } catch {
@@ -112,7 +113,7 @@ onMounted(loadCurrencies);
           <span class="label">{{ t('invoices.currency') }}</span>
           <select v-model="currency">
             <option v-for="c in currencies" :key="c.code" :value="c.code">
-              {{ c.code }} — {{ c.name }}
+              {{ labelFor(currencies, c.code) }} — {{ c.name }}
             </option>
           </select>
         </label>

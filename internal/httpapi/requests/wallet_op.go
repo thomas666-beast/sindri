@@ -14,7 +14,7 @@ type WalletOp struct {
 
 func (r *WalletOp) Rules() map[string][]string {
 	return map[string][]string{
-		"Currency": {"required", "min:3", "max:3", "exists:currencies,code"},
+		"Currency": {"required", "min:2", "max:16", "exists:active_currencies,code"},
 		"Amount":   {"required", "gte:1"},
 	}
 }

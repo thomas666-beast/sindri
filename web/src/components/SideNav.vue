@@ -1,9 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue';
-import { RouterLink, useRouter } from 'vue-router';
+import { RouterLink } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { useAuthStore } from '../stores/auth';
-import { usePanelStore } from '../stores/panel';
 
 const props = defineProps<{
   open: boolean;
@@ -15,8 +14,6 @@ const emit = defineEmits<{
 
 const { t } = useI18n();
 const auth = useAuthStore();
-const panel = usePanelStore();
-const router = useRouter();
 
 interface Section {
   heading: string;
@@ -63,40 +60,9 @@ const userSections = computed<Section[]>(() => {
   ];
 });
 
-const adminSections = computed<Section[]>(() => {
-  if (!auth.user?.is_admin) return [];
-  return [
-    {
-      heading: t('nav.admin'),
-      items: [
-        { label: t('nav.admin'), to: '/admin', admin: true },
-        { label: t('nav.users_admin'), to: '/admin/users', admin: true },
-        { label: t('nav.order_look_up_admin'), to: '/admin/lookup', admin: true }, // <-- ADD THIS
-        { label: t('nav.disputes_admin'), to: '/admin/orders', admin: true },
-        { label: t('nav.withdrawals_admin'), to: '/admin/withdrawals', admin: true },
-        { label: t('nav.tickets_admin'), to: '/admin/tickets', admin: true },
-        { label: t('nav.transactions_admin'), to: '/admin/transactions', admin: true },
-      ],
-    },
-  ];
-});
-
-const sections = computed<Section[]>(() => {
-  if (!auth.user) return [];
-  return panel.mode === 'admin' ? adminSections.value : userSections.value;
-});
-
-function switchToAdmin() {
-  panel.switchToAdmin();
-  router.push({ name: 'admin' });
-  emit('close');
-}
-
-function switchToUser() {
-  panel.switchToUser();
-  router.push({ name: 'wallet' });
-  emit('close');
-}
+// The admin panel is a separate layout at /admin (see AdminLayout.vue);
+// admins only get a link to it here.
+const sections = computed<Section[]>(() => userSections.value);
 </script>
 
 <template>
@@ -121,12 +87,9 @@ function switchToUser() {
     </nav>
 
     <div v-if="auth.user?.is_admin" class="panel-switch">
-      <button v-if="panel.mode === 'user'" class="switch-btn admin" @click="switchToAdmin">
-        {{ t('nav.switch_to_admin') }}
-      </button>
-      <button v-else class="switch-btn user" @click="switchToUser">
-        {{ t('nav.switch_to_user') }}
-      </button>
+      <RouterLink to="/admin" class="switch-btn admin" @click="emit('close')">
+        {{ t('nav.admin_panel') }} →
+      </RouterLink>
     </div>
   </aside>
 </template>
@@ -213,6 +176,10 @@ function switchToUser() {
   margin-top: var(--space-3);
 }
 .switch-btn {
+  display: block;
+  box-sizing: border-box;
+  text-align: center;
+  text-decoration: none;
   width: 100%;
   border-radius: var(--radius-sm);
   font-family: inherit;

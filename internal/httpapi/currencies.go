@@ -18,6 +18,9 @@ type currencyError struct {
 func listCurrenciesHandler(svc *currency.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		list, err := svc.List(r.Context())
+		if r.URL.Query().Get("all") == "1" {
+			list, err = svc.ListAll(r.Context())
+		}
 		if err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
@@ -26,6 +29,7 @@ func listCurrenciesHandler(svc *currency.Service) http.HandlerFunc {
 		}
 
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(currenciesResponse{Data: list})
 	}

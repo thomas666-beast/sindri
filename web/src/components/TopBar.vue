@@ -3,7 +3,6 @@ import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
 import { useAuthStore } from '../stores/auth';
-import { usePanelStore } from '../stores/panel';
 import { useChatStore } from '../stores/chatStore';
 import NotificationsBell from './NotificationsBell.vue';
 import { useBrand } from '../composables/useBrand'
@@ -11,7 +10,6 @@ import { useBrand } from '../composables/useBrand'
 const brand = useBrand()
 const { t } = useI18n();
 const auth = useAuthStore();
-const panel = usePanelStore();
 const chatStore = useChatStore();
 const router = useRouter();
 
@@ -23,7 +21,6 @@ const menuOpen = ref(false);
 
 async function logout() {
   await auth.logout();
-  panel.reset();
   router.push({ name: 'login' });
 }
 
@@ -71,7 +68,6 @@ onBeforeUnmount(() => {
     <span class="brand-name">{{ brand.name }}</span>
     </RouterLink>
 
-    <span v-if="panel.mode === 'admin'" class="admin-badge">admin mode</span>
 
     <div class="spacer"></div>
 

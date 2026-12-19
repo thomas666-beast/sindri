@@ -47,6 +47,41 @@ func (q *Queries) GetSellerDashboardStats(ctx context.Context, sellerID string) 
 	return i, err
 }
 
+const listSellerEarningsByCurrency = `-- name: ListSellerEarningsByCurrency :many
+SELECT currency_code, SUM(amount - commission_amount)::bigint AS earned
+FROM orders
+WHERE seller_id = $1::uuid AND status = 'completed'
+GROUP BY currency_code
+ORDER BY currency_code
+`
+
+type ListSellerEarningsByCurrencyRow struct {
+	CurrencyCode string `json:"currency_code"`
+	Earned       int64  `json:"earned"`
+}
+
+// Seller share of completed orders, one row per currency. Amounts in
+// different currencies are never summed together (ADR-001, ADR-010).
+func (q *Queries) ListSellerEarningsByCurrency(ctx context.Context, sellerID string) ([]ListSellerEarningsByCurrencyRow, error) {
+	rows, err := q.db.Query(ctx, listSellerEarningsByCurrency, sellerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSellerEarningsByCurrencyRow{}
+	for rows.Next() {
+		var i ListSellerEarningsByCurrencyRow
+		if err := rows.Scan(&i.CurrencyCode, &i.Earned); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const statsDashboard = `-- name: StatsDashboard :one
 WITH
   user_stats AS (

@@ -72,8 +72,17 @@ type Page struct {
 	HasMore    bool    `json:"has_more"`
 }
 
+type CurrencyAmount struct {
+	CurrencyCode string `json:"currency_code"`
+	Amount       int64  `json:"amount"`
+}
+
 type DashboardStats struct {
-	TotalEarned        int64 `json:"total_earned"`
+	// TotalEarned is kept for API compatibility. It sums minor units across
+	// currencies and is therefore only meaningful with a single currency —
+	// use EarnedByCurrency.
+	TotalEarned        int64            `json:"total_earned"`
+	EarnedByCurrency   []CurrencyAmount `json:"earned_by_currency"`
 	ActiveOrders       int64 `json:"active_orders"`
 	PendingWithdrawals int64 `json:"pending_withdrawals"`
 	ActiveProducts     int64 `json:"active_products"`
@@ -549,8 +558,8 @@ func (s *Service) CreateInvoice(ctx context.Context, in CreateInvoiceInput) (*Or
 	if in.Amount <= 0 {
 		return nil, fmt.Errorf("amount must be positive")
 	}
-	if len(in.Currency) != 3 {
-		return nil, fmt.Errorf("currency must be 3 chars")
+	if l := len(in.Currency); l < 2 || l > 16 {
+		return nil, fmt.Errorf("currency code must be 2-16 chars")
 	}
 
 	cpct, _ := s.settings.Int(ctx, "commission_percent", 5)
@@ -1098,8 +1107,17 @@ func (s *Service) GetDashboardStats(ctx context.Context, sellerID string) (*Dash
 	if err != nil {
 		return nil, fmt.Errorf("get dashboard stats: %w", err)
 	}
+	earnRows, err := s.q.ListSellerEarningsByCurrency(ctx, sellerID)
+	if err != nil {
+		return nil, fmt.Errorf("get earnings by currency: %w", err)
+	}
+	earned := make([]CurrencyAmount, 0, len(earnRows))
+	for _, e := range earnRows {
+		earned = append(earned, CurrencyAmount{CurrencyCode: e.CurrencyCode, Amount: e.Earned})
+	}
 	return &DashboardStats{
 		TotalEarned:        row.TotalEarned,
+		EarnedByCurrency:   earned,
 		ActiveOrders:       row.ActiveOrders,
 		PendingWithdrawals: row.PendingWithdrawals,
 		ActiveProducts:     row.ActiveProducts,

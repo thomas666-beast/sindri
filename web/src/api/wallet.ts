@@ -1,3 +1,4 @@
+import { getCurrencies } from '../lib/money';
 import { api } from '../api';
 
 export interface Balance {
@@ -11,6 +12,10 @@ export interface Currency {
   name: string;
   symbol: string;
   decimal_digits: number;
+  kind?: 'fiat' | 'crypto';
+  network?: string;
+  /** false = disabled in CURRENCIES (only returned with ?all=1) */
+  active?: boolean;
 }
 
 export async function listWallets(): Promise<Balance[]> {
@@ -18,9 +23,9 @@ export async function listWallets(): Promise<Balance[]> {
   return data.data;
 }
 
+// Enabled currencies (cached once per page load; see lib/money.ts).
 export async function listCurrencies(): Promise<Currency[]> {
-  const { data } = await api.get<{ data: Currency[] }>('/currencies');
-  return data.data;
+  return getCurrencies();
 }
 
 export async function deposit(currency: string, amount: number): Promise<Balance> {

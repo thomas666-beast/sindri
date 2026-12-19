@@ -2,12 +2,15 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useI18n } from 'vue-i18n';
 import * as chatApi from '../api/chatApi';
-import { useChatSocket } from '../lib/ws';
+import { useChatSocket, newClientId, type WsIncoming } from '../lib/ws';
 import { useAuthStore } from '../stores/auth';
 import { useRoute } from 'vue-router';
 import UserSearchInput from '../components/UserSearchInput.vue';
 import { useChatStore } from '../stores/chatStore';
 import { getErrorMessage } from '../api';
+
+const CONV_PAGE = 30;
+const MSG_PAGE = 50;
 
 const chatStore = useChatStore();
 const { t } = useI18n();
@@ -17,6 +20,8 @@ const route = useRoute();
 const messageInputRef = ref<HTMLInputElement | null>(null);
 
 const conversations = ref<chatApi.Conversation[]>([]);
+const convHasMore = ref(false);
+const loadingMoreConvs = ref(false);
 const activeId = ref<string>('');
 const messages = ref<chatApi.Message[]>([]);
 const nextCursor = ref<string>('');
@@ -39,22 +44,51 @@ const groupMembers = ref('');
 const modalBusy = ref(false);
 const modalError = ref<string | null>(null);
 
-const localTyping = ref(false);
+// ── typing (throttled: "true" at most every 3s, "false" after 2s idle) ──
 let typingTimer: number | null = null;
+let lastTypingSent = 0;
+const typingExpiry = new Map<string, number>();
 
 function notifyTyping() {
   if (!activeId.value) return;
-  if (!localTyping.value) {
-    localTyping.value = true;
+  const now = Date.now();
+  if (now - lastTypingSent > 3000) {
+    lastTypingSent = now;
     socket.sendTyping(activeId.value, true);
   }
   if (typingTimer) window.clearTimeout(typingTimer);
-  typingTimer = window.setTimeout(() => {
-    localTyping.value = false;
-    socket.sendTyping(activeId.value, false);
-  }, 2000);
+  typingTimer = window.setTimeout(stopTyping, 2000);
 }
 
+function stopTyping() {
+  if (typingTimer) window.clearTimeout(typingTimer);
+  typingTimer = null;
+  if (lastTypingSent && activeId.value) socket.sendTyping(activeId.value, false);
+  lastTypingSent = 0;
+}
+
+function setTyping(userId: string, on: boolean) {
+  const next = new Set(typingUsers.value);
+  const old = typingExpiry.get(userId);
+  if (old) window.clearTimeout(old);
+  typingExpiry.delete(userId);
+  if (on) {
+    next.add(userId);
+    // Safety net if the "stopped" event is lost.
+    typingExpiry.set(userId, window.setTimeout(() => setTyping(userId, false), 6000));
+  } else {
+    next.delete(userId);
+  }
+  typingUsers.value = next;
+}
+
+function clearTypingUsers() {
+  for (const tm of typingExpiry.values()) window.clearTimeout(tm);
+  typingExpiry.clear();
+  typingUsers.value = new Set();
+}
+
+// ── conversation list (paginated, updated locally from socket events) ──
 function syncGlobalUnread() {
   let total = 0;
   for (const c of conversations.value) {
@@ -68,15 +102,18 @@ async function loadConversations(silent = false) {
   if (!silent) loadingConvs.value = true;
   error.value = null;
   try {
-    conversations.value = await chatApi.listConversations();
-    
+    // Reload as many as are currently shown so pagination is kept.
+    const limit = Math.min(Math.max(conversations.value.length, CONV_PAGE), 100);
+    const list = await chatApi.listConversations(limit, 0);
+    convHasMore.value = list.length === limit;
+    conversations.value = list;
+
     if (activeId.value) {
       const activeConv = conversations.value.find(c => c.id === activeId.value);
       if (activeConv) activeConv.unread_count = 0;
     }
-
     syncGlobalUnread();
-    
+
     const openId = route.query.open as string | undefined;
     if (openId && !activeId.value) {
       const found = conversations.value.find((c) => c.id === openId);
@@ -89,36 +126,86 @@ async function loadConversations(silent = false) {
   }
 }
 
+async function loadMoreConversations() {
+  if (!convHasMore.value || loadingMoreConvs.value) return;
+  loadingMoreConvs.value = true;
+  try {
+    const page = await chatApi.listConversations(CONV_PAGE, conversations.value.length);
+    const seen = new Set(conversations.value.map(c => c.id));
+    conversations.value.push(...page.filter(c => !seen.has(c.id)));
+    convHasMore.value = page.length === CONV_PAGE;
+    syncGlobalUnread();
+  } catch {
+  } finally {
+    loadingMoreConvs.value = false;
+  }
+}
+
+function previewOf(m: chatApi.Message): string {
+  return m.attachment ? `📎 ${m.attachment.filename}` : m.body;
+}
+
+/** Move a conversation to the top with the new last message, no refetch. */
+function bumpConversation(m: chatApi.Message, countUnread: boolean) {
+  const idx = conversations.value.findIndex(c => c.id === m.conversation_id);
+  if (idx === -1) {
+    loadConversations(true); // a conversation we haven't seen yet
+    return;
+  }
+  const conv = conversations.value[idx];
+  conv.last_message_text = previewOf(m);
+  conv.last_message_at_unix = m.created_at_unix;
+  if (countUnread) conv.unread_count++;
+  if (idx > 0) {
+    conversations.value.splice(idx, 1);
+    conversations.value.unshift(conv);
+  }
+  syncGlobalUnread();
+}
+
+// ── messages ──
+function markActiveRead() {
+  if (!activeId.value) return;
+  if (socket.connected.value) socket.sendRead(activeId.value);
+  else chatApi.markRead(activeId.value).catch(() => {});
+}
+
+async function fetchLatest(id: string) {
+  const page = await chatApi.listMessages(id, '', MSG_PAGE);
+  if (activeId.value !== id) return; // user switched meanwhile
+  messages.value = [...page.messages].reverse();
+  nextCursor.value = page.next_cursor ?? '';
+  hasMore.value = page.has_more;
+  await nextTick();
+  scrollToBottom();
+}
+
 async function openConversation(id: string) {
   if (activeId.value === id) return;
-  if (activeId.value) socket.unsubscribe(activeId.value);
-  
+  if (activeId.value) {
+    stopTyping();
+    socket.unsubscribe(activeId.value);
+  }
+
   activeId.value = id;
-  socket.subscribe(id); 
+  socket.subscribe(id);
 
   const conv = conversations.value.find(c => c.id === id);
   if (conv) {
     conv.unread_count = 0;
     syncGlobalUnread();
   }
-  
+
   messages.value = [];
   nextCursor.value = '';
   hasMore.value = false;
   loadingMessages.value = true;
-  typingUsers.value = new Set();
+  clearTypingUsers();
   downloadError.value = null; // Reset error on chat switch
 
   try {
-    const page = await chatApi.listMessages(id);
-    messages.value = [...page.messages].reverse();
-    nextCursor.value = page.next_cursor ?? '';
-    hasMore.value = page.has_more;
-
-    await nextTick();
-    scrollToBottom();
-    
-    chatApi.markRead(id).catch(() => {});
+    await fetchLatest(id);
+    markActiveRead();
     await nextTick();
     messageInputRef.value?.focus();
   } catch (e) {
@@ -131,19 +218,34 @@ async function openConversation(id: string) {
 async function loadOlder() {
   if (!hasMore.value || !nextCursor.value || loadingMore.value) return;
   loadingMore.value = true;
+  const id = activeId.value;
   const el = messagesEl.value;
   const prevHeight = el?.scrollHeight ?? 0;
   try {
-    const page = await chatApi.listMessages(activeId.value, nextCursor.value, 50);
-    messages.value = [...page.messages].reverse().concat(messages.value);
+    const page = await chatApi.listMessages(id, nextCursor.value, MSG_PAGE);
+    if (activeId.value !== id) return;
+    const seen = new Set(messages.value.map(m => m.id));
+    const older = [...page.messages].reverse().filter(m => !seen.has(m.id));
+    messages.value = older.concat(messages.value);
     nextCursor.value = page.next_cursor ?? '';
     hasMore.value = page.has_more;
     await nextTick();
-    if (el) el.scrollTop = el.scrollHeight - prevHeight;
+    if (el) el.scrollTop = el.scrollHeight - prevHeight; // keep position
   } catch (e) {
   } finally {
     loadingMore.value = false;
   }
+}
+
+// Infinite scroll: load older when close to the top.
+function onMessagesScroll() {
+  const el = messagesEl.value;
+  if (el && el.scrollTop < 80) loadOlder();
+}
+
+function isNearBottom(): boolean {
+  const el = messagesEl.value;
+  return !el || el.scrollHeight - el.scrollTop - el.clientHeight < 120;
 }
 
 function scrollToBottom() {
@@ -151,43 +253,54 @@ function scrollToBottom() {
   if (el) el.scrollTop = el.scrollHeight;
 }
 
+function pushLocal(body: string) {
+  messages.value.push({
+    id: 'sys-local-' + Date.now(),
+    conversation_id: activeId.value,
+    author_id: auth.user!.id,
+    body,
+    created_at_unix: Math.floor(Date.now() / 1000),
+    system: true,
+  });
+  nextTick(() => scrollToBottom());
+}
+
 async function handleFileUpload(e: Event) {
   const target = e.target as HTMLInputElement;
   const file = target.files?.[0];
   if (!file || !activeId.value) return;
-
   target.value = '';
 
+  if (file.size > 10 * 1024 * 1024) {
+    error.value = 'file too large (max 10MB)';
+    return;
+  }
+
+  const convId = activeId.value;
   const tempId = 'temp-file-' + Date.now();
-  const optimisticMsg: chatApi.Message = {
+  messages.value.push({
     id: tempId,
-    conversation_id: activeId.value,
+    conversation_id: convId,
     author_id: auth.user!.id,
     body: `Uploading ${file.name}...`,
     created_at_unix: Math.floor(Date.now() / 1000),
-  };
-  messages.value.push(optimisticMsg);
+  });
   nextTick(() => scrollToBottom());
 
   try {
-    const msg = await chatApi.uploadAttachment(activeId.value, file);
-    const exists = messages.value.some(m => m.id === msg.id);
-    
-    if (exists) {
+    const msg = await chatApi.uploadAttachment(convId, file);
+    // The socket may have delivered it already.
+    if (messages.value.some(m => m.id === msg.id)) {
       messages.value = messages.value.filter(m => m.id !== tempId);
     } else {
       const idx = messages.value.findIndex(m => m.id === tempId);
-      if (idx !== -1) {
-        messages.value[idx] = msg;
-      } else {
-        messages.value.push(msg);
-      }
+      if (idx !== -1) messages.value[idx] = msg;
+      else if (activeId.value === convId) messages.value.push(msg);
     }
-    
+    bumpConversation(msg, false);
     nextTick(() => scrollToBottom());
-    loadConversations(true);
-  } catch {
-    error.value = 'File upload failed';
+  } catch (err) {
+    error.value = getErrorMessage(err) || 'File upload failed';
     messages.value = messages.value.filter(m => m.id !== tempId);
   }
 }
@@ -229,32 +342,20 @@ function sendMessage() {
   if (!body || !activeId.value) return;
 
   if (body === '/help') {
-    let helpText = '';
-
     if (activeConv.value?.kind === 'dm') {
-      helpText = `Available commands for DMs:
+      pushLocal(`Available commands for DMs:
 /help - show this message
-/clear - clear your chat history`;
+/clear - clear your chat history`);
     } else {
-      helpText = `Available commands for Groups:
+      pushLocal(`Available commands for Groups:
 /help - show this message
 /members - list all members in this group
 /invite @username - add user to group
-/remove @username - remove user from group
+/remove @username - remove user from group (creator only)
 /clear - clear your chat history
-/leave - leave the group`;
+/leave - leave the group`);
     }
-    
-    messages.value.push({
-      id: 'sys-help-' + Date.now(),
-      conversation_id: activeId.value,
-      author_id: auth.user!.id,
-      body: helpText,
-      created_at_unix: Math.floor(Date.now() / 1000),
-    });
-    
     sendBody.value = '';
-    nextTick(() => scrollToBottom());
     return;
   }
 
@@ -262,94 +363,160 @@ function sendMessage() {
     const membersList = activeConv.value.members
       .map((m) => `@${m.username}`)
       .join('\n');
-      
-    messages.value.push({
-      id: 'sys-members-' + Date.now(),
-      conversation_id: activeId.value,
-      author_id: auth.user!.id,
-      body: `Group Members:\n${membersList}`,
-      created_at_unix: Math.floor(Date.now() / 1000),
-    });
-    
+    pushLocal(`Group Members:\n${membersList}`);
     sendBody.value = '';
-    nextTick(() => scrollToBottom());
     return;
   }
 
-  const tempId = 'temp-' + Date.now();
-  const optimisticMsg: chatApi.Message = {
-    id: tempId,
-    conversation_id: activeId.value,
-    author_id: auth.user!.id,
-    body: body,
-    created_at_unix: Math.floor(Date.now() / 1000),
-  };
-  messages.value.push(optimisticMsg);
-  sendBody.value = '';
-  nextTick(() => scrollToBottom());
+  const clientId = newClientId();
+  const isCommand = body.startsWith('/');
+  if (!isCommand) {
+    // Optimistic bubble, matched back by client_id (not by body).
+    messages.value.push({
+      id: 'temp-' + clientId,
+      client_id: clientId,
+      conversation_id: activeId.value,
+      author_id: auth.user!.id,
+      body,
+      created_at_unix: Math.floor(Date.now() / 1000),
+    });
+    nextTick(() => scrollToBottom());
+  }
 
-  const ok = socket.send(activeId.value, body);
-  if (!ok) {
+  if (!socket.send(activeId.value, body, clientId)) {
+    markFailed(clientId);
     error.value = 'not connected — try again';
     return;
   }
-  
-  if (typingTimer) window.clearTimeout(typingTimer);
-  localTyping.value = false;
-  socket.sendTyping(activeId.value, false);
+  sendBody.value = '';
+  stopTyping();
 }
 
-const offMessage = socket.onMessage((msg) => {
-  if (msg.type === 'message' && msg.message) {
-    if (msg.message.conversation_id === activeId.value) {
-      const tempIdx = messages.value.findIndex((m) => m.id.startsWith('temp-') && m.body === msg.message!.body);
-      if (tempIdx !== -1) {
-        messages.value[tempIdx] = msg.message;
-      } else {
-        const exists = messages.value.some((m) => m.id === msg.message!.id);
-        if (!exists) {
-          if (msg.message.id === 'sys' && msg.message.body === 'Chat cleared.') {
-             messages.value = [msg.message];
-          } else {
-             messages.value.push(msg.message);
-          }
-          nextTick(() => scrollToBottom());
-          
-          if (document.hasFocus()) {
-            chatApi.markRead(activeId.value).catch(() => {});
-          }
-        }
-      }
-    }
-    loadConversations(true); 
-  } else if (msg.type === 'chat.unread') {
-    if (msg.conversation_id === activeId.value) {
+function markFailed(clientId?: string) {
+  if (!clientId) return;
+  const m = messages.value.find(x => x.client_id === clientId && x.id.startsWith('temp-'));
+  if (m) m.failed = true;
+}
+
+function retry(m: chatApi.Message) {
+  if (!m.client_id || !activeId.value) return;
+  m.failed = false;
+  if (!socket.send(activeId.value, m.body, m.client_id)) {
+    m.failed = true;
+  }
+}
+
+function handleSystem(msg: chatApi.Message) {
+  switch (msg.command) {
+    case 'clear':
+      messages.value = [msg];
+      hasMore.value = false;
+      nextCursor.value = '';
+      return;
+    case 'leave': {
+      const id = msg.conversation_id;
+      socket.unsubscribe(id);
+      conversations.value = conversations.value.filter(c => c.id !== id);
+      activeId.value = '';
+      messages.value = [];
+      syncGlobalUnread();
       return;
     }
-    const conv = conversations.value.find(c => c.id === msg.conversation_id);
-    if (conv) {
-      conv.unread_count++;
-      syncGlobalUnread(); 
-    } else {
-      loadConversations(true);
+    case 'invite':
+    case 'remove':
+      loadConversations(true); // refresh member list
+  }
+  messages.value.push(msg);
+  nextTick(() => scrollToBottom());
+}
+
+function onIncomingMessage(m: chatApi.Message) {
+  if (m.system) {
+    if (m.conversation_id === activeId.value) handleSystem(m);
+    return;
+  }
+
+  if (m.conversation_id === activeId.value) {
+    const mine = m.author_id === auth.user?.id;
+    const tempIdx = m.client_id
+      ? messages.value.findIndex(x => x.client_id === m.client_id && x.id.startsWith('temp-'))
+      : -1;
+    if (tempIdx !== -1) {
+      messages.value[tempIdx] = m;
+    } else if (!messages.value.some(x => x.id === m.id)) {
+      const stick = mine || isNearBottom();
+      messages.value.push(m);
+      if (stick) nextTick(() => scrollToBottom());
     }
-  } else if (msg.type === 'typing' && msg.conversation_id === activeId.value && msg.user_id) {
-    if (msg.user_id === auth.user?.id) return;
-    const next = new Set(typingUsers.value);
-    if (msg.is_typing) {
-      next.add(msg.user_id);
-    } else {
-      next.delete(msg.user_id);
+    if (!mine) {
+      setTyping(m.author_id, false);
+      if (document.visibilityState === 'visible') markActiveRead();
     }
-    typingUsers.value = next;
-  } else if (msg.type === 'error') {
-    error.value = msg.error ?? 'socket error';
+  }
+  bumpConversation(m, false);
+}
+
+function onReadEvent(msg: WsIncoming) {
+  const conv = conversations.value.find(c => c.id === msg.conversation_id);
+  if (!conv || !msg.user_id) return;
+  const member = conv.members.find(m => m.id === msg.user_id);
+  if (member && msg.read_at_unix) member.last_read_at_unix = msg.read_at_unix;
+  if (msg.user_id === auth.user?.id) {
+    conv.unread_count = 0; // read on another device
+    syncGlobalUnread();
+  }
+}
+
+socket.onMessage((msg) => {
+  switch (msg.type) {
+    case 'message':
+      if (msg.message) onIncomingMessage(msg.message);
+      break;
+    case 'chat.unread':
+      // Active room gets the "message" event; this one is for the list.
+      if (msg.conversation_id === activeId.value || !msg.message) {
+        if (!msg.message && msg.conversation_id !== activeId.value) loadConversations(true);
+        break;
+      }
+      bumpConversation(msg.message, true);
+      break;
+    case 'read':
+      onReadEvent(msg);
+      break;
+    case 'typing':
+      if (msg.conversation_id === activeId.value && msg.user_id && msg.user_id !== auth.user?.id) {
+        setTyping(msg.user_id, !!msg.is_typing);
+      }
+      break;
+    case 'unsubscribed':
+      if (msg.conversation_id === activeId.value) {
+        conversations.value = conversations.value.filter(c => c.id !== msg.conversation_id);
+        activeId.value = '';
+        messages.value = [];
+      }
+      break;
+    case 'error':
+      markFailed(msg.client_id);
+      error.value = msg.error ?? 'socket error';
+      break;
   }
 });
 
+// After a reconnect, refetch what we may have missed.
+socket.onReconnect(() => {
+  loadConversations(true);
+  if (activeId.value) fetchLatest(activeId.value).then(markActiveRead).catch(() => {});
+});
+
+function onVisibility() {
+  if (document.visibilityState === 'visible' && activeId.value) markActiveRead();
+}
+
 onBeforeUnmount(() => {
-  offMessage();
-  if (typingTimer) window.clearTimeout(typingTimer);
+  stopTyping();
+  clearTypingUsers();
+  if (activeId.value) socket.unsubscribe(activeId.value);
+  document.removeEventListener('visibilitychange', onVisibility);
 });
 
 function closeModals() {
@@ -371,7 +538,7 @@ async function submitDm() {
   modalBusy.value = true;
   try {
     const conv = await chatApi.startDMByUsername(username);
-    await loadConversations();
+    await loadConversations(true);
     closeModals();
     await openConversation(conv.id);
   } catch (e: any) {
@@ -386,7 +553,7 @@ async function submitGroup() {
   const title = groupTitle.value.trim();
   const usernames = groupMembers.value
     .split(',')
-    .map((s) => s.trim())
+    .map((s) => s.trim().replace(/^@/, ''))
     .filter(Boolean);
   if (!title) {
     modalError.value = 'title required';
@@ -399,7 +566,7 @@ async function submitGroup() {
   modalBusy.value = true;
   try {
     const conv = await chatApi.createGroupByUsernames(title, usernames);
-    await loadConversations();
+    await loadConversations(true);
     closeModals();
     await openConversation(conv.id);
   } catch (e: any) {
@@ -409,26 +576,21 @@ async function submitGroup() {
   }
 }
 
+function pad(n: number) { return n < 10 ? '0' + n : String(n); }
+
 function fmtTime(unix: number): string {
   const d = new Date(unix * 1000);
   const today = new Date();
-  const sameDay =
-    d.getFullYear() === today.getFullYear() &&
-    d.getMonth() === today.getMonth() &&
-    d.getDate() === today.getDate();
-  if (sameDay) {
-    return d.toISOString().slice(11, 16);
-  }
-  return d.toISOString().slice(5, 16).replace('T', ' ');
+  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  if (d.toDateString() === today.toDateString()) return hm;
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
 }
 
 function fmtDate(unix?: number): string {
   if (!unix) return '';
   const d = new Date(unix * 1000);
-  const today = new Date();
-  const sameDay = d.getDate() === today.getDate() && d.getMonth() === today.getMonth() && d.getFullYear() === today.getFullYear();
-  if (sameDay) return d.toISOString().slice(11, 16);
-  return d.toISOString().slice(5, 10);
+  if (d.toDateString() === new Date().toDateString()) return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 function convTitle(c: chatApi.Conversation): string {
@@ -438,6 +600,10 @@ function convTitle(c: chatApi.Conversation): string {
   return `dm · ${c.id.slice(0, 8)}`;
 }
 
+const activeConv = computed(() =>
+  conversations.value.find((c) => c.id === activeId.value)
+);
+
 const membersById = computed(() => {
   const map: Record<string, chatApi.Member> = {};
   if (activeConv.value) {
@@ -446,9 +612,27 @@ const membersById = computed(() => {
   return map;
 });
 
-const activeConv = computed(() =>
-  conversations.value.find((c) => c.id === activeId.value)
-);
+const isSystem = (m: chatApi.Message) => !!m.system || m.id.startsWith('sys');
+
+// Read receipt shown under my latest delivered message.
+const lastMineId = computed(() => {
+  for (let i = messages.value.length - 1; i >= 0; i--) {
+    const m = messages.value[i];
+    if (m.author_id === auth.user?.id && !isSystem(m) && !m.id.startsWith('temp-')) return m.id;
+  }
+  return '';
+});
+
+const seenLabel = computed(() => {
+  const m = messages.value.find(x => x.id === lastMineId.value);
+  const conv = activeConv.value;
+  if (!m || !conv) return '';
+  const others = conv.members.filter(x => x.id !== auth.user?.id);
+  const seen = others.filter(x => (x.last_read_at_unix ?? 0) >= m.created_at_unix);
+  if (seen.length === 0) return t('chat.delivered');
+  if (conv.kind === 'dm' || seen.length === others.length) return t('chat.seen');
+  return t('chat.seen_by', { n: seen.length });
+});
 
 const canSend = computed(
   () => socket.connected.value && activeId.value && sendBody.value.trim().length > 0
@@ -475,13 +659,7 @@ watch(
 onMounted(() => {
   loadConversations();
   chatStore.clearUnread();
-  
-  window.addEventListener('ws-reconnected', () => {
-    loadConversations(true); 
-    if (activeId.value) {
-      openConversation(activeId.value);
-    }
-  });
+  document.addEventListener('visibilitychange', onVisibility);
 });
 </script>
 
@@ -526,6 +704,11 @@ onMounted(() => {
             {{ c.last_message_text || 'No messages yet' }}
           </div>
         </li>
+        <li v-if="convHasMore" class="conv-more">
+          <button class="btn-sm" :disabled="loadingMoreConvs" @click="loadMoreConversations">
+            {{ loadingMoreConvs ? t('chat.loading_more') : t('chat.load_more_convs') }}
+          </button>
+        </li>
       </ul>
     </aside>
 
@@ -542,7 +725,7 @@ onMounted(() => {
           </span>
         </header>
 
-        <div ref="messagesEl" class="messages">
+        <div ref="messagesEl" class="messages" @scroll.passive="onMessagesScroll">
           <button
             v-if="hasMore"
             class="load-older"
@@ -560,9 +743,9 @@ onMounted(() => {
             v-for="m in messages"
             :key="m.id"
             class="msg"
-            :class="{ mine: m.author_id === auth.user?.id, temp: m.id.startsWith('temp-'), system: m.id.startsWith('sys') }"
+            :class="{ mine: m.author_id === auth.user?.id, temp: m.id.startsWith('temp-'), failed: m.failed, system: isSystem(m) }"
           >
-            <div class="msg-head" v-if="!m.id.startsWith('sys')">
+            <div class="msg-head" v-if="!isSystem(m)">
               <span class="author">
                 {{ m.author_id === auth.user?.id
                   ? t('chat.you')
@@ -601,6 +784,8 @@ onMounted(() => {
                 <span v-else class="muted">[File attachment]</span>
               </template>
             </div>
+            <button v-if="m.failed" class="retry" @click="retry(m)">{{ t('chat.retry') }}</button>
+            <div v-if="m.id === lastMineId && seenLabel" class="receipt">{{ seenLabel }}</div>
           </div>
         </div>
 
@@ -682,6 +867,11 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.conv-more { list-style: none; padding: 8px; text-align: center; }
+.msg.failed { opacity: 0.6; border-color: #d33 !important; }
+.retry { background: none; border: none; color: #ff6b6b; cursor: pointer; font-size: 0.75rem; padding: 2px 0; }
+.receipt { font-size: 0.7rem; opacity: 0.55; text-align: right; margin-top: 2px; }
+
 .chat {
   display: grid;
   grid-template-columns: 300px 1fr;

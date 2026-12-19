@@ -54,8 +54,8 @@ func (s *Service) RequestWithdrawal(ctx context.Context, userID, currency string
 	if amount <= 0 {
 		return nil, ErrInvalidAmount
 	}
-	if len(currency) != 3 {
-		return nil, fmt.Errorf("currency must be 3 chars")
+	if l := len(currency); l < 2 || l > 16 {
+		return nil, fmt.Errorf("currency code must be 2-16 chars")
 	}
 
 	// System account must never withdraw — it exists only to hold commission.

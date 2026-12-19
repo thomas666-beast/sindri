@@ -67,7 +67,12 @@ func (s *Service) Register(ctx context.Context, in RegisterInput) (*PublicUser, 
 		return nil, ErrWeakPassword
 	}
 	if in.PreferredCurrency == "" {
-		in.PreferredCurrency = "USD"
+		// First entry of CURRENCIES (see currency.Service.Sync).
+		def, err := s.q.DefaultCurrency(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("default currency: %w", err)
+		}
+		in.PreferredCurrency = def
 	}
 
 	hash, err := kitpassword.HashPassword(in.Password)

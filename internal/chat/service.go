@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -56,6 +57,14 @@ type Message struct {
 	Body           string      `json:"body"`
 	CreatedAtUnix  int64       `json:"created_at_unix"`
 	Attachment     *Attachment `json:"attachment,omitempty"`
+	// ClientID echoes the sender's optimistic id so the UI can swap its
+	// temporary bubble for the stored message without guessing by body.
+	ClientID string `json:"client_id,omitempty"`
+	// System is set for command replies (/clear, /invite, ...). They are
+	// never stored and are only delivered to the sender.
+	System bool `json:"system,omitempty"`
+	// Command is the command that produced a system message ("clear", ...).
+	Command string `json:"command,omitempty"`
 }
 
 type Page struct {
@@ -73,10 +82,64 @@ type Service struct {
 	cipher     *crypto.Cipher
 	notifier   Notifier
 	uploadsDir string
+
+	// members caches conversation membership. Every membership change goes
+	// through this service (single instance, ADR-008), so entries are
+	// invalidated on write; the TTL is only a safety net.
+	membersMu sync.RWMutex
+	members   map[string]memberEntry
 }
 
+type memberEntry struct {
+	ids []string
+	set map[string]struct{}
+	at  time.Time
+}
+
+const (
+	memberCacheTTL = 30 * time.Second
+	memberCacheMax = 10_000
+)
+
 func NewService(q dbgen.Querier, c *crypto.Cipher, notifier Notifier, uploadsDir string) *Service {
-	return &Service{q: q, cipher: c, notifier: notifier, uploadsDir: uploadsDir}
+	return &Service{
+		q: q, cipher: c, notifier: notifier, uploadsDir: uploadsDir,
+		members: make(map[string]memberEntry),
+	}
+}
+
+// memberSet returns the cached member list of a conversation, loading it on
+// a miss. Unknown conversations yield an empty set.
+func (s *Service) memberSet(ctx context.Context, convID string) (memberEntry, error) {
+	s.membersMu.RLock()
+	e, ok := s.members[convID]
+	s.membersMu.RUnlock()
+	if ok && time.Since(e.at) < memberCacheTTL {
+		return e, nil
+	}
+
+	ids, err := s.q.ListMembers(ctx, convID)
+	if err != nil {
+		return memberEntry{}, fmt.Errorf("list members: %w", err)
+	}
+	e = memberEntry{ids: ids, set: make(map[string]struct{}, len(ids)), at: time.Now()}
+	for _, id := range ids {
+		e.set[id] = struct{}{}
+	}
+
+	s.membersMu.Lock()
+	if len(s.members) >= memberCacheMax {
+		s.members = make(map[string]memberEntry) // bounded: drop everything
+	}
+	s.members[convID] = e
+	s.membersMu.Unlock()
+	return e, nil
+}
+
+func (s *Service) invalidateMembers(convID string) {
+	s.membersMu.Lock()
+	delete(s.members, convID)
+	s.membersMu.Unlock()
 }
 
 func (s *Service) StartDM(ctx context.Context, userA, userB string) (*Conversation, error) {
@@ -102,6 +165,7 @@ func (s *Service) StartDM(ctx context.Context, userA, userB string) (*Conversati
 	}
 	_ = s.q.AddMember(ctx, dbgen.AddMemberParams{ConversationID: c.ID, UserID: userA})
 	_ = s.q.AddMember(ctx, dbgen.AddMemberParams{ConversationID: c.ID, UserID: userB})
+	s.invalidateMembers(c.ID)
 
 	return toConv(c.ID, c.Kind, c.Title, 2, nil, c.CreatedAt, nil), nil
 }
@@ -132,6 +196,7 @@ func (s *Service) CreateGroup(ctx context.Context, creatorID, title string, memb
 	for _, id := range ids {
 		_ = s.q.AddMember(ctx, dbgen.AddMemberParams{ConversationID: c.ID, UserID: id})
 	}
+	s.invalidateMembers(c.ID)
 
 	return toConv(c.ID, c.Kind, &title, int64(len(ids)), nil, c.CreatedAt, nil), nil
 }
@@ -149,23 +214,33 @@ func (s *Service) ListMine(ctx context.Context, userID string, limit, offset int
 	if err != nil {
 		return nil, fmt.Errorf("list: %w", err)
 	}
-	out := make([]Conversation, 0, len(rows))
+	// One query for the members of every conversation on this page,
+	// instead of one query per conversation.
+	ids := make([]string, 0, len(rows))
 	for _, r := range rows {
-		memberRows, err := s.q.ListMembersWithReadState(ctx, r.ID)
+		ids = append(ids, r.ID)
+	}
+	byConv := make(map[string][]Member, len(rows))
+	if len(ids) > 0 {
+		memberRows, err := s.q.ListMembersForConversations(ctx, ids)
 		if err != nil {
-			return nil, fmt.Errorf("members for %s: %w", r.ID, err)
+			return nil, fmt.Errorf("members: %w", err)
 		}
-		members := make([]Member, 0, len(memberRows))
 		for _, m := range memberRows {
 			var lastRead *int64
 			if m.LastReadAt.Valid {
 				t := m.LastReadAt.Time.Unix()
 				lastRead = &t
 			}
-			members = append(members, Member{
+			byConv[m.ConversationID] = append(byConv[m.ConversationID], Member{
 				ID: m.ID, Username: m.Username, LastReadAtUnix: lastRead,
 			})
 		}
+	}
+
+	out := make([]Conversation, 0, len(rows))
+	for _, r := range rows {
+		members := byConv[r.ID]
 
 		t := r.UpdatedAt.Unix()
 		lastAt := &t
@@ -284,13 +359,18 @@ func (s *Service) ListMessages(ctx context.Context, convID, userID, cursor strin
 				size = *r.AttachmentSizeBytes
 			}
 
+			// The stored filename is a random id; the real name is the
+			// encrypted message body (see UploadAttachment).
+			if plaintext, err := s.cipher.Decrypt(r.Ciphertext, r.Nonce); err == nil {
+				filename = string(plaintext)
+			}
 			msg.Attachment = &Attachment{
 				ID:          pgUUIDString(r.AttachmentID),
 				Filename:    filename,
 				ContentType: contentType,
 				SizeBytes:   size,
 			}
-			msg.Body = filename 
+			msg.Body = filename
 		} else {
 			plaintext, err := s.cipher.Decrypt(r.Ciphertext, r.Nonce)
 			if err == nil {
@@ -320,65 +400,8 @@ func (s *Service) SendMessage(ctx context.Context, convID, authorID, body string
 
 	// ── IRC COMMANDS ──
 	if strings.HasPrefix(body, "/") {
-		parts := strings.Fields(body)
-		cmd := strings.ToLower(parts[0])
-
-		switch cmd {
-		case "/clear":
-			_ = s.q.ClearChatForUser(ctx, dbgen.ClearChatForUserParams{
-				ConversationID: convID, UserID: authorID,
-			})
-			return &Message{
-				ID: "sys", ConversationID: convID, AuthorID: authorID,
-				Body: "Chat cleared.", CreatedAtUnix: time.Now().Unix(),
-			}, nil
-
-		case "/leave":
-			_ = s.q.RemoveMember(ctx, dbgen.RemoveMemberParams{
-				ConversationID: convID, UserID: authorID,
-			})
-			return &Message{
-				ID: "sys", ConversationID: convID, AuthorID: authorID,
-				Body: "You left the group.", CreatedAtUnix: time.Now().Unix(),
-			}, nil
-
-		case "/invite":
-			if len(parts) < 2 {
-				return nil, fmt.Errorf("usage: /invite @username")
-			}
-			targetUsername := strings.TrimPrefix(parts[1], "@")
-			targetID, err := s.ResolveUserID(ctx, targetUsername)
-			if err != nil {
-				return nil, fmt.Errorf("user not found: %s", targetUsername)
-			}
-			isMember, _ := s.isMember(ctx, convID, targetID)
-			if isMember {
-				return nil, fmt.Errorf("%s is already in the group", targetUsername)
-			}
-			_ = s.q.AddMember(ctx, dbgen.AddMemberParams{
-				ConversationID: convID, UserID: targetID,
-			})
-			return &Message{
-				ID: "sys", ConversationID: convID, AuthorID: authorID,
-				Body: fmt.Sprintf("Invited @%s to the group.", targetUsername), CreatedAtUnix: time.Now().Unix(),
-			}, nil
-
-		case "/remove":
-			if len(parts) < 2 {
-				return nil, fmt.Errorf("usage: /remove @username")
-			}
-			targetUsername := strings.TrimPrefix(parts[1], "@")
-			targetID, err := s.ResolveUserID(ctx, targetUsername)
-			if err != nil {
-				return nil, fmt.Errorf("user not found: %s", targetUsername)
-			}
-			_ = s.q.RemoveMember(ctx, dbgen.RemoveMemberParams{
-				ConversationID: convID, UserID: targetID,
-			})
-			return &Message{
-				ID: "sys", ConversationID: convID, AuthorID: authorID,
-				Body: fmt.Sprintf("Removed @%s from the group.", targetUsername), CreatedAtUnix: time.Now().Unix(),
-			}, nil
+		if msg, handled, err := s.runCommand(ctx, convID, authorID, body); handled {
+			return msg, err
 		}
 	}
 
@@ -388,15 +411,13 @@ func (s *Service) SendMessage(ctx context.Context, convID, authorID, body string
 		return nil, fmt.Errorf("encrypt: %w", err)
 	}
 
-	row, err := s.q.InsertMessage(ctx, dbgen.InsertMessageParams{
+	row, err := s.q.InsertMessageAndTouch(ctx, dbgen.InsertMessageAndTouchParams{
 		ConversationID: convID, AuthorID: authorID,
 		Ciphertext: ct, Nonce: nonce,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("insert: %w", err)
 	}
-	
-	_ = s.q.TouchConversation(ctx, convID)
 
 	return &Message{
 		ID: row.ID, ConversationID: row.ConversationID, AuthorID: row.AuthorID,
@@ -405,9 +426,19 @@ func (s *Service) SendMessage(ctx context.Context, convID, authorID, body string
 }
 
 func (s *Service) UploadAttachment(ctx context.Context, convID, authorID, filename, contentType string, data []byte) (*Message, error) {
-	ok, _ := s.isMember(ctx, convID, authorID)
+	ok, err := s.isMember(ctx, convID, authorID)
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return nil, ErrForbidden
+	}
+	if len(data) == 0 {
+		return nil, ErrInvalid
+	}
+	filename = sanitizeFilename(filename)
+	if contentType == "" {
+		contentType = "application/octet-stream"
 	}
 
 	// 1. Encrypt the file data
@@ -436,7 +467,7 @@ func (s *Service) UploadAttachment(ctx context.Context, convID, authorID, filena
 	}
 
 	// 4. Insert the message with the encrypted filename as the body
-	row, err := s.q.InsertMessage(ctx, dbgen.InsertMessageParams{
+	row, err := s.q.InsertMessageAndTouch(ctx, dbgen.InsertMessageAndTouchParams{
 		ConversationID: convID, AuthorID: authorID,
 		Ciphertext: encryptedName, Nonce: nameNonce,
 	})
@@ -455,8 +486,6 @@ func (s *Service) UploadAttachment(ctx context.Context, convID, authorID, filena
 		_ = os.Remove(filePath)
 		return nil, fmt.Errorf("insert attachment: %w", err)
 	}
-	
-	_ = s.q.TouchConversation(ctx, convID)
 
 	return &Message{
 		ID: row.ID, ConversationID: row.ConversationID, AuthorID: row.AuthorID,
@@ -515,20 +544,36 @@ func (s *Service) DownloadAttachment(ctx context.Context, attID, userID string) 
 }
 
 func (s *Service) MarkRead(ctx context.Context, convID, userID string) error {
-	ok, err := s.isMember(ctx, convID, userID)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return ErrForbidden
-	}
-	return s.q.MarkConversationRead(ctx, dbgen.MarkConversationReadParams{
-		ConversationID: convID, UserID: userID,
-	})
+	_, err := s.MarkReadAt(ctx, convID, userID)
+	return err
 }
 
+// MarkReadAt marks the conversation read and returns the stored timestamp
+// (unix seconds) so read receipts can be pushed to the other members.
+func (s *Service) MarkReadAt(ctx context.Context, convID, userID string) (int64, error) {
+	ok, err := s.isMember(ctx, convID, userID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, ErrForbidden
+	}
+	ts, err := s.q.MarkConversationReadReturning(ctx, dbgen.MarkConversationReadReturningParams{
+		ConversationID: convID, UserID: userID,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("mark read: %w", err)
+	}
+	return ts.Time.Unix(), nil
+}
+
+// Members returns the member ids of a conversation (cached).
 func (s *Service) Members(ctx context.Context, convID string) ([]string, error) {
-	return s.q.ListMembers(ctx, convID)
+	e, err := s.memberSet(ctx, convID)
+	if err != nil {
+		return nil, err
+	}
+	return e.ids, nil
 }
 
 func (s *Service) ResolveUserID(ctx context.Context, username string) (string, error) {
@@ -543,13 +588,20 @@ func (s *Service) ResolveUserID(ctx context.Context, username string) (string, e
 }
 
 func (s *Service) isMember(ctx context.Context, convID, userID string) (bool, error) {
-	ok, err := s.q.IsMember(ctx, dbgen.IsMemberParams{
-		ConversationID: convID, UserID: userID,
-	})
+	if _, err := uuid.Parse(convID); err != nil {
+		return false, nil // not a valid id → not a member (avoids a DB error)
+	}
+	e, err := s.memberSet(ctx, convID)
 	if err != nil {
 		return false, fmt.Errorf("is member: %w", err)
 	}
+	_, ok := e.set[userID]
 	return ok, nil
+}
+
+// IsMember is the exported form used by the WebSocket hub.
+func (s *Service) IsMember(ctx context.Context, convID, userID string) (bool, error) {
+	return s.isMember(ctx, convID, userID)
 }
 
 func (s *Service) UnreadCount(ctx context.Context, userID string) (int64, error) {

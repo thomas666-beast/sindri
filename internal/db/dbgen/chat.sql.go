@@ -305,6 +305,50 @@ func (q *Queries) InsertMessage(ctx context.Context, arg InsertMessageParams) (C
 	return i, err
 }
 
+const insertMessageAndTouch = `-- name: InsertMessageAndTouch :one
+WITH ins AS (
+    INSERT INTO chat_messages (conversation_id, author_id, ciphertext, nonce)
+    VALUES ($1, $2, $3, $4)
+    RETURNING id, conversation_id, author_id, created_at
+), touch AS (
+    UPDATE chat_conversations SET updated_at = now()
+    WHERE id = (SELECT conversation_id FROM ins)
+)
+SELECT id, conversation_id, author_id, created_at FROM ins
+`
+
+type InsertMessageAndTouchParams struct {
+	ConversationID string `json:"conversation_id"`
+	AuthorID       string `json:"author_id"`
+	Ciphertext     []byte `json:"ciphertext"`
+	Nonce          []byte `json:"nonce"`
+}
+
+type InsertMessageAndTouchRow struct {
+	ID             string    `json:"id"`
+	ConversationID string    `json:"conversation_id"`
+	AuthorID       string    `json:"author_id"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
+// Insert a message and bump the conversation's updated_at in one round trip.
+func (q *Queries) InsertMessageAndTouch(ctx context.Context, arg InsertMessageAndTouchParams) (InsertMessageAndTouchRow, error) {
+	row := q.db.QueryRow(ctx, insertMessageAndTouch,
+		arg.ConversationID,
+		arg.AuthorID,
+		arg.Ciphertext,
+		arg.Nonce,
+	)
+	var i InsertMessageAndTouchRow
+	err := row.Scan(
+		&i.ID,
+		&i.ConversationID,
+		&i.AuthorID,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const isMember = `-- name: IsMember :one
 SELECT EXISTS (
     SELECT 1 FROM chat_members WHERE conversation_id = $1 AND user_id = $2
@@ -381,6 +425,51 @@ func (q *Queries) ListMembers(ctx context.Context, conversationID string) ([]str
 			return nil, err
 		}
 		items = append(items, user_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMembersForConversations = `-- name: ListMembersForConversations :many
+SELECT
+    m.conversation_id,
+    u.id,
+    u.username,
+    m.last_read_at
+FROM chat_members m
+JOIN users u ON u.id = m.user_id
+WHERE m.conversation_id = ANY($1::uuid[])
+ORDER BY m.conversation_id, m.joined_at ASC
+`
+
+type ListMembersForConversationsRow struct {
+	ConversationID string             `json:"conversation_id"`
+	ID             string             `json:"id"`
+	Username       string             `json:"username"`
+	LastReadAt     pgtype.Timestamptz `json:"last_read_at"`
+}
+
+// Batched member lookup for ListMyConversations (replaces one query per row).
+func (q *Queries) ListMembersForConversations(ctx context.Context, conversationIds []string) ([]ListMembersForConversationsRow, error) {
+	rows, err := q.db.Query(ctx, listMembersForConversations, conversationIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListMembersForConversationsRow{}
+	for rows.Next() {
+		var i ListMembersForConversationsRow
+		if err := rows.Scan(
+			&i.ConversationID,
+			&i.ID,
+			&i.Username,
+			&i.LastReadAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -515,38 +604,37 @@ SELECT
     c.title,
     c.created_at,
     c.updated_at,
-    (SELECT count(*) FROM chat_members WHERE conversation_id = c.id) AS member_count,
-    
-    -- Last Message Details
-    (SELECT m.ciphertext FROM chat_messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1) AS last_ciphertext,
-    (SELECT m.nonce FROM chat_messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC LIMIT 1) AS last_nonce,
-    
-    -- Last Attachment ID (ONLY if it belongs to the last message)
-    COALESCE(
-        (SELECT a.id::text 
-         FROM chat_attachments a 
-         JOIN chat_messages m ON m.id = a.message_id 
-         WHERE m.conversation_id = c.id 
-           AND m.id = (SELECT id FROM chat_messages WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1)
-         LIMIT 1), 
-        ''
-    ) AS last_attachment_id,
-    
-    -- Unread Count
-    (
-        SELECT count(*)::bigint 
-        FROM chat_messages m 
-        WHERE m.conversation_id = c.id
-          AND m.created_at > COALESCE(
-              (SELECT last_read_at FROM chat_members WHERE conversation_id = c.id AND user_id = $1::uuid),
-              '1970-01-01'::timestamptz
-          )
-          AND m.author_id != $1::uuid
-    ) AS unread_count
-
-FROM chat_conversations c
-JOIN chat_members m ON m.conversation_id = c.id
-WHERE m.user_id = $1::uuid
+    mc.member_count,
+    lm.ciphertext AS last_ciphertext,
+    lm.nonce      AS last_nonce,
+    COALESCE(la.id::text, '')::text AS last_attachment_id,
+    uc.unread_count
+FROM chat_members me
+JOIN chat_conversations c ON c.id = me.conversation_id
+CROSS JOIN LATERAL (
+    SELECT count(*)::bigint AS member_count
+    FROM chat_members x WHERE x.conversation_id = c.id
+) mc
+LEFT JOIN LATERAL (
+    SELECT m.id, m.ciphertext, m.nonce
+    FROM chat_messages m
+    WHERE m.conversation_id = c.id
+      AND (me.cleared_at IS NULL OR m.created_at > me.cleared_at)
+    ORDER BY m.created_at DESC, m.id DESC
+    LIMIT 1
+) lm ON TRUE
+LEFT JOIN LATERAL (
+    SELECT a.id FROM chat_attachments a WHERE a.message_id = lm.id LIMIT 1
+) la ON TRUE
+CROSS JOIN LATERAL (
+    SELECT count(*)::bigint AS unread_count
+    FROM chat_messages m
+    WHERE m.conversation_id = c.id
+      AND m.author_id <> me.user_id
+      AND m.created_at > COALESCE(me.last_read_at, '-infinity'::timestamptz)
+      AND (me.cleared_at IS NULL OR m.created_at > me.cleared_at)
+) uc
+WHERE me.user_id = $1::uuid
 ORDER BY c.updated_at DESC, c.id DESC
 LIMIT $3 OFFSET $2
 `
@@ -558,18 +646,23 @@ type ListMyConversationsParams struct {
 }
 
 type ListMyConversationsRow struct {
-	ID               string      `json:"id"`
-	Kind             string      `json:"kind"`
-	Title            *string     `json:"title"`
-	CreatedAt        time.Time   `json:"created_at"`
-	UpdatedAt        time.Time   `json:"updated_at"`
-	MemberCount      int64       `json:"member_count"`
-	LastCiphertext   []byte      `json:"last_ciphertext"`
-	LastNonce        []byte      `json:"last_nonce"`
-	LastAttachmentID interface{} `json:"last_attachment_id"`
-	UnreadCount      int64       `json:"unread_count"`
+	ID               string    `json:"id"`
+	Kind             string    `json:"kind"`
+	Title            *string   `json:"title"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+	MemberCount      int64     `json:"member_count"`
+	LastCiphertext   []byte    `json:"last_ciphertext"`
+	LastNonce        []byte    `json:"last_nonce"`
+	LastAttachmentID string    `json:"last_attachment_id"`
+	UnreadCount      int64     `json:"unread_count"`
 }
 
+// One row per conversation the user belongs to. LATERAL subqueries replace
+// the previous 5 correlated subqueries; each one is a single index probe on
+// chat_messages_conv_idx (conversation_id, created_at DESC, id DESC).
+// Messages before the member's cleared_at are ignored (same rule as
+// ListMessages).
 func (q *Queries) ListMyConversations(ctx context.Context, arg ListMyConversationsParams) ([]ListMyConversationsRow, error) {
 	rows, err := q.db.Query(ctx, listMyConversations, arg.UserID, arg.Offset, arg.Limit)
 	if err != nil {
@@ -615,6 +708,25 @@ type MarkConversationReadParams struct {
 func (q *Queries) MarkConversationRead(ctx context.Context, arg MarkConversationReadParams) error {
 	_, err := q.db.Exec(ctx, markConversationRead, arg.ConversationID, arg.UserID)
 	return err
+}
+
+const markConversationReadReturning = `-- name: MarkConversationReadReturning :one
+UPDATE chat_members
+SET last_read_at = now()
+WHERE conversation_id = $1 AND user_id = $2
+RETURNING last_read_at
+`
+
+type MarkConversationReadReturningParams struct {
+	ConversationID string `json:"conversation_id"`
+	UserID         string `json:"user_id"`
+}
+
+func (q *Queries) MarkConversationReadReturning(ctx context.Context, arg MarkConversationReadReturningParams) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, markConversationReadReturning, arg.ConversationID, arg.UserID)
+	var last_read_at pgtype.Timestamptz
+	err := row.Scan(&last_read_at)
+	return last_read_at, err
 }
 
 const removeMember = `-- name: RemoveMember :exec

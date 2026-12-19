@@ -237,6 +237,11 @@ up to 2^53, which at 2 decimal places is ~$90 trillion. Sufficient for this app.
 
 **Where.** Everywhere. Never introduce a `float64` field for money.
 
+**Note (2026-12-10).** Crypto raises the scale to 8 decimals (BTC) and 6
+(USDT). 2^53 satoshis is ~90 million BTC, still above the 21M supply. The
+frontend now converts with exact string arithmetic, and `parseAmount` rejects
+input with more decimals than the currency allows instead of rounding.
+
 ---
 
 ## ADR-011 — API versioning: `/api/v1/`
@@ -400,6 +405,75 @@ at most once a year.
 
 ---
 
+## ADR-018 — Currencies are configured by `CURRENCIES`; crypto is a currency
+
+**Decision.** The set of enabled currencies is the `CURRENCIES` env var
+(comma-separated, required, first = default). At every API start it is synced
+to `currencies.active` + `sort_order`; unknown codes abort startup. BTC (8
+decimals), `USDT_TRC20` and `USDT_ERC20` (6 decimals) are ordinary rows with
+`kind = 'crypto'` and a `network`. Codes widened to `VARCHAR(16)`.
+
+**Why.** Deployments differ in which currencies they accept, and that is a
+deployment decision (ADR-009), not code. Treating crypto as a currency reuses
+wallets, escrow, ledger and withdrawals unchanged. USDT per network are
+separate currencies because funds on Tron and Ethereum are not interchangeable.
+
+**Trade-off.** Disabling a currency must never strand money: balances in
+inactive currencies remain visible and withdrawable; only new products,
+invoices and deposits are blocked (`active_currencies` view in validators).
+Deposits stay in dev mode (instant credit) until a real provider exists.
+
+**Where.** `migrations/20261203120000_crypto_currencies.sql`,
+`internal/config`, `internal/currency`, `web/src/lib/money.ts`.
+
+---
+
+## ADR-019 — Chat hub: per-client write pumps, cached membership, private system messages
+
+**Decision.** Each WebSocket client has a buffered send queue (64) drained by
+its own write pump with ping/pong; a client whose queue is full is dropped
+rather than blocking the hub. Conversation membership is cached in memory
+(30 s TTL, bounded size) and invalidated on DM/group creation, invite, leave
+and remove. Inbound frames are limited (64 KB, token bucket 10/s burst 30,
+200 subscriptions). Slash commands (`/clear`, `/leave`, `/invite`, `/remove`)
+are executed server-side; their confirmation messages go only to the sender.
+`/invite`, `/remove` and `/leave` are group-only; `/remove` is creator-only.
+Message sends carry a `client_id` echoed back for optimistic UI.
+
+**Why.** One slow browser must not stall delivery for everyone, and a DB
+membership query per frame does not scale. Server-side commands keep group
+rules in one place.
+
+**Trade-off.** Membership changes can take up to the TTL to propagate if made
+outside the chat service. Still single-instance (ADR-008). Disabling a user
+also closes their sockets (`hub.DisconnectUser`).
+
+**Where.** `internal/chat/hub.go`, `internal/chat/commands.go`,
+`internal/chat/service.go`, `web/src/lib/ws.ts`, `web/src/pages/ChatPage.vue`.
+
+---
+
+## ADR-020 — The admin panel is a separate area at `/admin`
+
+**Decision.** Admin pages live under `/admin` with their own layout
+(`AdminLayout.vue`: own top bar and sidebar) and their own login page at
+`/admin/login`. Non-admins are redirected there; the user app shows only a
+link. Authorization is still enforced on the server for every
+`/api/v1/admin/*` route.
+
+**Why.** Mixing admin tools into the user sidebar (the earlier "panel"
+toggle) made both worse. A separate URL space is easy to bookmark, to put
+behind an extra proxy rule, and to reason about.
+
+**Trade-off.** One SPA bundle still ships both areas, but admin pages are
+lazy-loaded chunks, so regular users never download them.
+
+**Where.** `web/src/router.ts`, `web/src/layouts/AdminLayout.vue`,
+`web/src/pages/AdminLoginPage.vue`, `internal/httpapi/static.go` (SPA fallback
+when `WEB_DIST_DIR` is set).
+
+---
+
 ## Changelog
 
 - **2026-10-29** — Initial version. ADR-001 through ADR-015 captured after the
@@ -411,3 +485,8 @@ at most once a year.
     `VITE_APP_BRAND_NAME` reference.
   - Added ADR-016 (KYC integration incomplete).
   - Added ADR-017 (brand name and mark are runtime config).
+- **2026-12-10** — Crypto, chat and admin.
+  - ADR-010: note on 8-decimal scale and exact frontend parsing.
+  - Added ADR-018 (CURRENCIES and crypto currencies).
+  - Added ADR-019 (chat hub design).
+  - Added ADR-020 (separate admin panel).

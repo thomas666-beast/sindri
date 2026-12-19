@@ -58,6 +58,7 @@ type Querier interface {
 	CreateWarning(ctx context.Context, arg CreateWarningParams) (CreateWarningRow, error)
 	CreateWithdrawalRequest(ctx context.Context, arg CreateWithdrawalRequestParams) (WithdrawalRequest, error)
 	DeactivateProduct(ctx context.Context, arg DeactivateProductParams) (int64, error)
+	DefaultCurrency(ctx context.Context) (string, error)
 	DeleteCategory(ctx context.Context, id string) (int64, error)
 	DeleteOldDeliverables(ctx context.Context) (int64, error)
 	DeleteProductImages(ctx context.Context, productID string) error
@@ -95,17 +96,29 @@ type Querier interface {
 	GetWithdrawalRequest(ctx context.Context, id string) (WithdrawalRequest, error)
 	HoldAvailable(ctx context.Context, arg HoldAvailableParams) (HoldAvailableRow, error)
 	InsertMessage(ctx context.Context, arg InsertMessageParams) (ChatMessage, error)
+	// Insert a message and bump the conversation's updated_at in one round trip.
+	InsertMessageAndTouch(ctx context.Context, arg InsertMessageAndTouchParams) (InsertMessageAndTouchRow, error)
 	InsertWalletTransaction(ctx context.Context, arg InsertWalletTransactionParams) (InsertWalletTransactionRow, error)
 	IsMember(ctx context.Context, arg IsMemberParams) (bool, error)
 	IsSystemUser(ctx context.Context, id string) (bool, error)
+	// Every currency, including disabled ones (for formatting old balances).
+	ListAllCurrencies(ctx context.Context) ([]ListAllCurrenciesRow, error)
+	ListAllCurrencyCodes(ctx context.Context) ([]string, error)
 	ListAttachmentsByMessage(ctx context.Context, messageIds []string) ([]ListAttachmentsByMessageRow, error)
 	ListCategories(ctx context.Context, arg ListCategoriesParams) ([]Category, error)
 	ListChildren(ctx context.Context, arg ListChildrenParams) ([]Category, error)
 	ListCurrencies(ctx context.Context) ([]ListCurrenciesRow, error)
 	ListInvoicesForUser(ctx context.Context, arg ListInvoicesForUserParams) ([]ListInvoicesForUserRow, error)
 	ListMembers(ctx context.Context, conversationID string) ([]string, error)
+	// Batched member lookup for ListMyConversations (replaces one query per row).
+	ListMembersForConversations(ctx context.Context, conversationIds []string) ([]ListMembersForConversationsRow, error)
 	ListMembersWithReadState(ctx context.Context, conversationID string) ([]ListMembersWithReadStateRow, error)
 	ListMessages(ctx context.Context, arg ListMessagesParams) ([]ListMessagesRow, error)
+	// One row per conversation the user belongs to. LATERAL subqueries replace
+	// the previous 5 correlated subqueries; each one is a single index probe on
+	// chat_messages_conv_idx (conversation_id, created_at DESC, id DESC).
+	// Messages before the member's cleared_at are ignored (same rule as
+	// ListMessages).
 	ListMyConversations(ctx context.Context, arg ListMyConversationsParams) ([]ListMyConversationsRow, error)
 	ListMyWarnings(ctx context.Context, arg ListMyWarningsParams) ([]Warning, error)
 	ListNotifications(ctx context.Context, arg ListNotificationsParams) ([]Notification, error)
@@ -117,6 +130,9 @@ type Querier interface {
 	ListProductsBySeller(ctx context.Context, arg ListProductsBySellerParams) ([]ListProductsBySellerRow, error)
 	ListReviewsByProduct(ctx context.Context, arg ListReviewsByProductParams) ([]ListReviewsByProductRow, error)
 	ListReviewsBySeller(ctx context.Context, arg ListReviewsBySellerParams) ([]ListReviewsBySellerRow, error)
+	// Seller share of completed orders, one row per currency. Amounts in
+	// different currencies are never summed together (ADR-001, ADR-010).
+	ListSellerEarningsByCurrency(ctx context.Context, sellerID string) ([]ListSellerEarningsByCurrencyRow, error)
 	ListTicketMessages(ctx context.Context, ticketID string) ([]TicketMessage, error)
 	ListTicketsForUser(ctx context.Context, arg ListTicketsForUserParams) ([]Ticket, error)
 	ListTransactionsForUser(ctx context.Context, arg ListTransactionsForUserParams) ([]ListTransactionsForUserRow, error)
@@ -126,6 +142,7 @@ type Querier interface {
 	LockWalletForUpdate(ctx context.Context, id string) (Wallet, error)
 	MarkAllNotificationsRead(ctx context.Context, userID string) (int64, error)
 	MarkConversationRead(ctx context.Context, arg MarkConversationReadParams) error
+	MarkConversationReadReturning(ctx context.Context, arg MarkConversationReadReturningParams) (pgtype.Timestamptz, error)
 	MarkInvoicePaid(ctx context.Context, arg MarkInvoicePaidParams) (Order, error)
 	MarkNotificationRead(ctx context.Context, arg MarkNotificationReadParams) (int64, error)
 	ProductRatingSummary(ctx context.Context, productID pgtype.UUID) (ProductRatingSummaryRow, error)
@@ -144,6 +161,9 @@ type Querier interface {
 	SetTicketStatus(ctx context.Context, arg SetTicketStatusParams) (Ticket, error)
 	StatsDashboard(ctx context.Context) (StatsDashboardRow, error)
 	SubtractFromAvailable(ctx context.Context, arg SubtractFromAvailableParams) (int64, error)
+	// Enables exactly the given codes (in the given order) and disables the rest.
+	// array_position gives the 1-based index used for sort_order.
+	SyncActiveCurrencies(ctx context.Context, codes []string) error
 	TouchConversation(ctx context.Context, id string) error
 	UpdateCategory(ctx context.Context, arg UpdateCategoryParams) (Category, error)
 	UpdateLastLogin(ctx context.Context, id string) error

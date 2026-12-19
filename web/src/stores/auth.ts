@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import * as api from '../api';
 import { getErrorMessage } from '../api';
+import { stopChatSocket } from '../lib/ws';
 
 export const useAuthStore = defineStore('auth', () => {
   const user = ref<api.User | null>(null);
@@ -54,6 +55,7 @@ export const useAuthStore = defineStore('auth', () => {
       // Even if the server call fails, clear local state.
     }
     user.value = null;
+    stopChatSocket();
   }
 
   return { user, loading, error, initialized, refresh, login, register, logout };

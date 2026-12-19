@@ -19,6 +19,6 @@ func (r *CreateInvoice) Rules() map[string][]string {
 		"BuyerUsername": {"required", "min:3", "max:32"},
 		"Title":         {"required", "min:1", "max:200"},
 		"Amount":        {"required", "gte:1"},
-		"Currency":      {"required", "min:3", "max:3", "exists:currencies,code"},
+		"Currency":      {"required", "min:2", "max:16", "exists:active_currencies,code"},
 	}
 }

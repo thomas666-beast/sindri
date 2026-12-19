@@ -64,3 +64,12 @@ SELECT
     
     -- 4. Active listings
     (SELECT count(*) FROM products WHERE seller_id = sqlc.arg('seller_id')::uuid AND is_active = TRUE)::bigint AS active_products;
+
+-- name: ListSellerEarningsByCurrency :many
+-- Seller share of completed orders, one row per currency. Amounts in
+-- different currencies are never summed together (ADR-001, ADR-010).
+SELECT currency_code, SUM(amount - commission_amount)::bigint AS earned
+FROM orders
+WHERE seller_id = sqlc.arg('seller_id')::uuid AND status = 'completed'
+GROUP BY currency_code
+ORDER BY currency_code;

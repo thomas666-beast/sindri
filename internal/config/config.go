@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -19,6 +20,8 @@ type Config struct {
 	CookieSecure      bool
 	UploadsDir        string
 	AllowedOrigins    []string
+	Currencies        []string
+	WebDistDir        string
 }
 
 func Load() (*Config, error) {
@@ -77,6 +80,13 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	// CURRENCIES is required: which currencies are enabled is a business
+	// decision, not something the code should guess. First entry = default.
+	currencies, err := ParseCurrencies(os.Getenv("CURRENCIES"))
+	if err != nil {
+		return nil, err
+	}
+
 	return &Config{
 		AppEnv:            appEnv,
 		HTTPPort:          port,
@@ -86,6 +96,8 @@ func Load() (*Config, error) {
 		CookieSecure:      cookieSecure,
 		UploadsDir:        uploadsDir,
 		AllowedOrigins:    allowedOrigins,
+		Currencies:        currencies,
+		WebDistDir:        os.Getenv("WEB_DIST_DIR"),
 	}, nil
 }
 
@@ -121,6 +133,43 @@ func ParseOrigins(raw string) ([]string, error) {
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("APP_ALLOWED_ORIGINS is set but contains no valid origins")
+	}
+	return out, nil
+}
+
+var currencyCodeRe = regexp.MustCompile(`^[A-Z0-9_]{2,16}$`)
+
+// ParseCurrencies splits a comma-separated CURRENCIES value, upper-cases and
+// de-duplicates it (order is preserved — the first code is the default).
+//
+//	"USD,EUR"                    → ["USD", "EUR"]
+//	" usd , btc,USDT_TRC20,usd " → ["USD", "BTC", "USDT_TRC20"]
+//	""                           → error
+func ParseCurrencies(raw string) ([]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, fmt.Errorf(
+			"CURRENCIES is required (comma-separated, first is the default, e.g. USD,EUR,BTC,USDT_TRC20,USDT_ERC20)",
+		)
+	}
+	seen := make(map[string]struct{})
+	out := make([]string, 0, 8)
+	for _, p := range strings.Split(raw, ",") {
+		p = strings.ToUpper(strings.TrimSpace(p))
+		if p == "" {
+			continue
+		}
+		if !currencyCodeRe.MatchString(p) {
+			return nil, fmt.Errorf("CURRENCIES: invalid code %q (A-Z, 0-9, _; 2-16 chars)", p)
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("CURRENCIES is set but contains no valid codes")
 	}
 	return out, nil
 }

@@ -13,6 +13,7 @@
 package main
 
 import (
+	"math"
 	"context"
 	"flag"
 	"fmt"
@@ -104,6 +105,26 @@ func run(ctx context.Context, pool *pgxpool.Pool) error {
 
 	rng := rand.New(rand.NewSource(*flagSeed))
 
+	// Only seed in currencies that are enabled (CURRENCIES in .env, applied
+	// by the API at boot). Falls back to whatever the DB has active.
+	curRows, err := q.ListCurrencies(ctx)
+	if err != nil {
+		return fmt.Errorf("currencies: %w", err)
+	}
+	if len(curRows) == 0 {
+		return fmt.Errorf("no active currencies — start the API once so CURRENCIES is applied")
+	}
+	for _, c := range curRows {
+		seedCurrencies = append(seedCurrencies, seedCurrency{code: c.Code, digits: int(c.DecimalDigits)})
+	}
+
+	// Argon2id is deliberately slow (~250ms). Every seeded user shares the
+	// same password, so hash it once instead of 1000 times.
+	sharedHash, err := kitpassword.HashPassword(defaultPassword)
+	if err != nil {
+		return fmt.Errorf("hash: %w", err)
+	}
+
 	// ---------------------------------------------------------------
 	// 1. Categories (reuse existing, create a few if empty)
 	// ---------------------------------------------------------------
@@ -132,14 +153,14 @@ func run(ctx context.Context, pool *pgxpool.Pool) error {
 		username := fmt.Sprintf("%s%04d", seededUsernamePrefix, i)
 		email := fmt.Sprintf("%s@example.com", username)
 
-		u, err := userSvc.Register(ctx, user.RegisterInput{
+		u, err := q.CreateUser(ctx, dbgen.CreateUserParams{
 			Email:             email,
+			PasswordHash:      sharedHash,
 			Username:          username,
-			Password:          defaultPassword,
-			PreferredCurrency: pickCurrency(rng),
+			PreferredCurrency: pickCurrency(rng).code,
 		})
 		if err != nil {
-			if strings.Contains(err.Error(), "already") {
+			if strings.Contains(err.Error(), "23505") {
 				// idempotent re-run: user already exists, keep going
 				continue
 			}
@@ -147,8 +168,9 @@ func run(ctx context.Context, pool *pgxpool.Pool) error {
 		}
 
 		// Fund the wallet so products can immediately be bought.
-		depositAmt := int64(100_000 + rng.Intn(900_000)) // $1,000 - $10,000
-		if _, err := walletSvc.Deposit(ctx, u.ID, pickCurrency(rng), depositAmt, ""); err != nil {
+		depCur := pickCurrency(rng)
+		depositAmt := depCur.amount(rng, 1_000, 10_000) // ~$1,000 - $10,000
+		if _, err := walletSvc.Deposit(ctx, u.ID, depCur.code, depositAmt, ""); err != nil {
 			return fmt.Errorf("deposit %s: %w", username, err)
 		}
 
@@ -160,12 +182,13 @@ func run(ctx context.Context, pool *pgxpool.Pool) error {
 				catID = cats[rng.Intn(len(cats))]
 			}
 			title := fmt.Sprintf("%s — item %d", titleWord(rng), p+1)
+			prodCur := pickCurrency(rng)
 			if _, err := productSvc.Create(ctx, product.CreateInput{
 				SellerID:     u.ID,
 				Title:        title,
 				Description:  descriptionFor(rng),
-				Price:        int64(1_000 + rng.Intn(499_000)), // $10 - $5000
-				CurrencyCode: pickCurrency(rng),
+				Price:        prodCur.amount(rng, 10, 5_000), // ~$10 - $5000
+				CurrencyCode: prodCur.code,
 				CategoryID:   catID,
 			}); err != nil {
 				return fmt.Errorf("product %s/%d: %w", username, p, err)
@@ -192,7 +215,7 @@ func ensureNamedUser(ctx context.Context, pool *pgxpool.Pool, us *user.Service, 
 		Email:             email,
 		Username:          username,
 		Password:          password,
-		PreferredCurrency: "USD",
+		PreferredCurrency: "",
 	})
 	if err == nil {
 		return nil
@@ -245,9 +268,33 @@ func ensureCategories(ctx context.Context, q dbgen.Querier) ([]string, error) {
 	return nil, nil
 }
 
-func pickCurrency(rng *rand.Rand) string {
-	choices := []string{"USD", "EUR", "BRL", "GBP", "JPY"}
-	return choices[rng.Intn(len(choices))]
+type seedCurrency struct {
+	code   string
+	digits int
+}
+
+var seedCurrencies []seedCurrency
+
+// usdPerUnit is a rough price so seeded crypto amounts look plausible.
+// Only used by the seeder — never for real money.
+var usdPerUnit = map[string]float64{"BTC": 60_000}
+
+func pickCurrency(rng *rand.Rand) seedCurrency {
+	return seedCurrencies[rng.Intn(len(seedCurrencies))]
+}
+
+// amount returns a random amount between lo and hi "dollars", expressed in
+// the currency's minor units (cents, satoshi, ...).
+func (c seedCurrency) amount(rng *rand.Rand, lo, hi int) int64 {
+	major := float64(lo) + rng.Float64()*float64(hi-lo)
+	if rate, ok := usdPerUnit[c.code]; ok {
+		major /= rate
+	}
+	v := int64(major * math.Pow10(c.digits))
+	if v < 1 {
+		v = 1
+	}
+	return v
 }
 
 func titleWord(rng *rand.Rand) string {

@@ -6,8 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
-	"fmt"
 	"io"
+	"mime"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/gorilla/websocket"
@@ -52,13 +52,25 @@ func chatDownloadAttachmentHandler(svc *chat.Service) http.HandlerFunc {
 				writeError(w, http.StatusForbidden, "not allowed")
 				return
 			}
+			if errors.Is(err, chat.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "not found")
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "download failed")
 			return
 		}
 
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
-		w.Header().Set("Content-Type", contentType)
-		w.Write(data)
+		disp := mime.FormatMediaType("attachment", map[string]string{"filename": filename})
+		if disp == "" {
+			disp = "attachment"
+		}
+		h := w.Header()
+		h.Set("Content-Disposition", disp)
+		h.Set("Content-Type", contentType)
+		h.Set("Content-Length", strconv.Itoa(len(data)))
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Cache-Control", "private, max-age=3600")
+		_, _ = w.Write(data)
 	}
 }
 
@@ -67,27 +79,59 @@ func chatUploadAttachmentHandler(svc *chat.Service, hub *chat.Hub) http.HandlerF
 		me, _ := auth.UserIDFromContext(r.Context())
 		convID := chi.URLParam(r, "id")
 
-		// Max 10MB
-		if err := r.ParseMultipartForm(10 << 20); err != nil {
-			writeError(w, http.StatusBadRequest, "file too large or malformed")
+		// Max 10MB. Stream the multipart body instead of ParseMultipartForm,
+		// which would spool to a temp file and copy the data twice.
+		const maxFile = 10 << 20
+		r.Body = http.MaxBytesReader(w, r.Body, maxFile+(1<<20))
+		mr, err := r.MultipartReader()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "multipart form required")
 			return
 		}
 
-		file, header, err := r.FormFile("file")
-		if err != nil {
+		var (
+			data        []byte
+			filename    string
+			contentType string
+		)
+		for {
+			part, err := mr.NextPart()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "file too large or malformed")
+				return
+			}
+			if part.FormName() != "file" {
+				_ = part.Close()
+				continue
+			}
+			filename = part.FileName()
+			contentType = part.Header.Get("Content-Type")
+			data, err = io.ReadAll(io.LimitReader(part, maxFile+1))
+			_ = part.Close()
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "file too large or malformed")
+				return
+			}
+			if len(data) > maxFile {
+				writeError(w, http.StatusRequestEntityTooLarge, "file too large (max 10MB)")
+				return
+			}
+			break
+		}
+		if len(data) == 0 {
 			writeError(w, http.StatusBadRequest, "file required")
 			return
 		}
-		defer file.Close()
 
-		data, err := io.ReadAll(file)
+		msg, err := svc.UploadAttachment(r.Context(), convID, me, filename, contentType, data)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "could not read file")
-			return
-		}
-
-		msg, err := svc.UploadAttachment(r.Context(), convID, me, header.Filename, header.Header.Get("Content-Type"), data)
-		if err != nil {
+			if errors.Is(err, chat.ErrForbidden) {
+				writeError(w, http.StatusForbidden, "not a member")
+				return
+			}
 			writeError(w, http.StatusInternalServerError, "upload failed")
 			return
 		}
@@ -236,7 +280,7 @@ func chatListMessagesHandler(svc *chat.Service) http.HandlerFunc {
 	}
 }
 
-func chatSendMessageHandler(svc *chat.Service) http.HandlerFunc {
+func chatSendMessageHandler(svc *chat.Service, hub *chat.Hub) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		me, _ := auth.UserIDFromContext(r.Context())
 
@@ -246,7 +290,11 @@ func chatSendMessageHandler(svc *chat.Service) http.HandlerFunc {
 			return
 		}
 
-		msg, err := svc.SendMessage(r.Context(), chi.URLParam(r, "id"), me, req.Body)
+		convID := chi.URLParam(r, "id")
+		msg, err := svc.SendMessage(r.Context(), convID, me, req.Body)
+		if err == nil && !msg.System {
+			hub.BroadcastMessage(convID, me, msg)
+		}
 		switch {
 		case errors.Is(err, chat.ErrForbidden):
 			writeError(w, http.StatusForbidden, "not a member")
@@ -284,7 +332,7 @@ func chatMarkReadHandler(svc *chat.Service) http.HandlerFunc {
 //
 // Origin checking is enforced by the upgrader built from allowedOrigins
 // (see newWSUpgrader) to prevent Cross-Site WebSocket Hijacking.
-func chatWSHandler(mgr *auth.Manager, hub *chat.Hub, allowedOrigins []string) http.HandlerFunc {
+func chatWSHandler(mgr *auth.Manager, checker auth.UserChecker, hub *chat.Hub, allowedOrigins []string) http.HandlerFunc {
 	upgrader := newWSUpgrader(allowedOrigins)
 	return func(w http.ResponseWriter, r *http.Request) {
 		token, err := mgr.ExtractToken(r)
@@ -297,6 +345,14 @@ func chatWSHandler(mgr *auth.Manager, hub *chat.Hub, allowedOrigins []string) ht
 			writeError(w, http.StatusUnauthorized, "invalid token")
 			return
 		}
+		// Same rule as RequireAuth: disabled accounts cannot open sockets.
+		if checker != nil {
+			active, _, err := checker.CheckActive(r.Context(), claims.UserID)
+			if err != nil || !active {
+				writeError(w, http.StatusUnauthorized, "account disabled")
+				return
+			}
+		}
 
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
@@ -306,8 +362,7 @@ func chatWSHandler(mgr *auth.Manager, hub *chat.Hub, allowedOrigins []string) ht
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 
-		client := &chat.Client{UserID: claims.UserID, Conn: conn}
-		hub.Serve(ctx, client)
+		hub.Serve(ctx, chat.NewClient(claims.UserID, conn))
 	}
 }
 
